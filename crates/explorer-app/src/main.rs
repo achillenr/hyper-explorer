@@ -8,6 +8,7 @@ mod shell;
 use app::HyperExplorerApp;
 use eframe::egui;
 use std::path::PathBuf;
+use tracing::error;
 
 fn main() -> eframe::Result<()> {
     tracing_subscriber::fmt::init();
@@ -15,7 +16,9 @@ fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|a| a == "--generate-ico") {
         if let Some(out_path) = args.get(pos + 1) {
-            let _ = icon::write_ico_file(&PathBuf::from(out_path));
+            if let Err(e) = icon::write_ico_file(&PathBuf::from(out_path)) {
+                error!("Failed to generate icon at {out_path}: {e}");
+            }
         }
         return Ok(());
     }
@@ -24,7 +27,11 @@ fn main() -> eframe::Result<()> {
     let (init_w, init_h, title) = if launcher_mode {
         (760.0, 480.0, "HyperExplorer — Launcher Rapide")
     } else {
-        (1280.0, 820.0, "HyperExplorer — Explorateur Natif Ultra-Rapide")
+        (
+            1280.0,
+            820.0,
+            "HyperExplorer — Explorateur Natif Ultra-Rapide",
+        )
     };
 
     let options = eframe::NativeOptions {

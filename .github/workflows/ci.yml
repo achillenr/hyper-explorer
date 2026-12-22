@@ -12,7 +12,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Lint with clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Check workspace
         run: cargo check --workspace --all-targets
       - name: Run workspace tests

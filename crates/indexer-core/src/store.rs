@@ -1,13 +1,19 @@
+use crate::ipc::IndexDelta;
+use anyhow::{bail, Context, Result};
+use bincode::Options;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
-use std::io::{BufReader, BufWriter};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 pub const FLAG_IS_DIR: u16 = 1 << 0;
 pub const FLAG_IS_HIDDEN: u16 = 1 << 1;
 pub const FLAG_IS_SYSTEM: u16 = 1 << 2;
 pub const FLAG_TOMBSTONE: u16 = 1 << 15;
+
+const SNAPSHOT_MAGIC: [u8; 8] = *b"HXIDX\0\0\x02";
+const MAX_SNAPSHOT_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB safety cap
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct FileEntry {
@@ -34,9 +40,26 @@ impl FileEntry {
     }
 
     #[inline]
+    pub fn is_system(&self) -> bool {
+        (self.flags & FLAG_IS_SYSTEM) != 0
+    }
+
+    #[inline]
     pub fn is_tombstone(&self) -> bool {
         (self.flags & FLAG_TOMBSTONE) != 0
     }
+}
+
+/// Input parameters for inserting or updating an entry in [`ArenaIndex`].
+#[derive(Debug, Clone, Copy)]
+pub struct EntryInput<'a> {
+    pub volume_idx: u16,
+    pub file_ref: u64,
+    pub parent_idx: u32,
+    pub name: &'a str,
+    pub flags: u16,
+    pub size: u64,
+    pub modified: i64,
 }
 
 /// Compact Structure-of-Arrays (SoA) file index designed to hold millions of entries
@@ -56,6 +79,17 @@ impl ArenaIndex {
         Self::default()
     }
 
+    pub fn with_capacity(entries: usize) -> Self {
+        Self {
+            volumes: Vec::new(),
+            names_arena: Vec::with_capacity(entries.saturating_mul(20)),
+            records: Vec::with_capacity(entries),
+            ref_to_idx: FxHashMap::with_capacity_and_hasher(entries, Default::default()),
+            usn_cursors: Vec::new(),
+            live_count: 0,
+        }
+    }
+
     pub fn add_volume(&mut self, root: impl Into<String>) -> u16 {
         let root_str = root.into();
         if let Some(pos) = self.volumes.iter().position(|v| v == &root_str) {
@@ -66,6 +100,21 @@ impl ArenaIndex {
         idx
     }
 
+    pub fn upsert_usn_cursor(&mut self, drive: &str, next_usn: i64, journal_id: u64) {
+        if let Some(entry) = self
+            .usn_cursors
+            .iter_mut()
+            .find(|(d, _, _)| d.eq_ignore_ascii_case(drive))
+        {
+            entry.1 = next_usn;
+            entry.2 = journal_id;
+        } else {
+            self.usn_cursors
+                .push((drive.to_string(), next_usn, journal_id));
+        }
+    }
+
+    /// Computes a 16-bit folded FNV-1a hash of the ASCII-lowercased file extension.
     #[inline]
     pub fn compute_ext_hash(name: &str, is_dir: bool) -> u16 {
         if is_dir {
@@ -78,89 +127,327 @@ impl ArenaIndex {
         if ext.is_empty() || ext.len() > 16 {
             return 0;
         }
-        let mut h: u16 = 0x811c;
+        let mut h: u32 = 0x811c_9dc5;
         for b in ext.bytes() {
-            let lower = b.to_ascii_lowercase();
-            h ^= lower as u16;
-            h = h.wrapping_mul(0x0101);
+            h ^= b.to_ascii_lowercase() as u32;
+            h = h.wrapping_mul(0x0100_0193);
         }
-        if h == 0 { 1 } else { h }
+        let folded = ((h >> 16) ^ (h & 0xFFFF)) as u16;
+        if folded == 0 {
+            1
+        } else {
+            folded
+        }
     }
 
-    pub fn insert_entry(
-        &mut self,
-        volume_idx: u16,
-        file_ref: u64,
-        parent_idx: u32,
-        name: &str,
-        flags: u16,
-        size: u64,
-        modified: i64,
-    ) -> u32 {
-        let name_bytes = name.as_bytes();
-        let name_offset = self.names_arena.len() as u32;
-        let name_len = name_bytes.len().min(u16::MAX as usize) as u16;
-        self.names_arena
-            .extend_from_slice(&name_bytes[..name_len as usize]);
+    /// Clips `name` cleanly to at most `u16::MAX` bytes on a valid UTF-8 char boundary.
+    #[inline]
+    fn clip_name(name: &str) -> &str {
+        if name.len() <= u16::MAX as usize {
+            return name;
+        }
+        let mut end = u16::MAX as usize;
+        while end > 0 && !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        &name[..end]
+    }
 
-        let is_dir = (flags & FLAG_IS_DIR) != 0;
-        let ext_hash = Self::compute_ext_hash(name, is_dir);
+    /// Appends a name into `names_arena`, triggering compaction first if needed to prevent
+    /// `u32` offset overflow.
+    fn push_name(&mut self, clipped: &str) -> (u32, u16) {
+        let needed = clipped.len();
+        if self.names_arena.len().saturating_add(needed) > u32::MAX as usize {
+            self.compact();
+        }
+        let offset = u32::try_from(self.names_arena.len()).unwrap_or(u32::MAX);
+        if offset == u32::MAX || self.names_arena.len().saturating_add(needed) > u32::MAX as usize {
+            return (0, 0);
+        }
+        self.names_arena.extend_from_slice(clipped.as_bytes());
+        (offset, needed as u16)
+    }
 
-        if let Some(&existing_idx) = self.ref_to_idx.get(&(volume_idx, file_ref)) {
+    pub fn insert_entry(&mut self, input: EntryInput<'_>) -> u32 {
+        let clipped = Self::clip_name(input.name);
+        let is_dir = (input.flags & FLAG_IS_DIR) != 0;
+        let ext_hash = Self::compute_ext_hash(clipped, is_dir);
+        let clean_flags = input.flags & !FLAG_TOMBSTONE;
+
+        if let Some(&existing_idx) = self.ref_to_idx.get(&(input.volume_idx, input.file_ref)) {
+            let same_name = self.name_of(existing_idx) == clipped;
+            let (name_offset, name_len) = if same_name {
+                let existing = &self.records[existing_idx as usize];
+                (existing.name_offset, existing.name_len)
+            } else {
+                self.push_name(clipped)
+            };
+
+            // Prevent self-parenting cycles.
+            let safe_parent = if input.parent_idx == existing_idx {
+                u32::MAX
+            } else {
+                input.parent_idx
+            };
+
             let entry = &mut self.records[existing_idx as usize];
             if entry.is_tombstone() {
                 self.live_count += 1;
             }
-            entry.parent_idx = parent_idx;
+            entry.parent_idx = safe_parent;
             entry.name_offset = name_offset;
             entry.name_len = name_len;
             entry.ext_hash = ext_hash;
-            entry.flags = flags & !FLAG_TOMBSTONE;
-            entry.size = size;
-            entry.modified = modified;
+            entry.flags = clean_flags;
+            // Preserve previously known size/modified if an incremental update doesn't carry them.
+            if input.size > 0 || is_dir {
+                entry.size = if is_dir { 0 } else { input.size };
+            }
+            if input.modified > 0 {
+                entry.modified = input.modified;
+            }
             return existing_idx;
         }
 
+        let (name_offset, name_len) = self.push_name(clipped);
         let idx = self.records.len() as u32;
+        let safe_parent = if input.parent_idx == idx {
+            u32::MAX
+        } else {
+            input.parent_idx
+        };
+
         self.records.push(FileEntry {
-            volume_idx,
-            flags: flags & !FLAG_TOMBSTONE,
-            parent_idx,
+            volume_idx: input.volume_idx,
+            flags: clean_flags,
+            parent_idx: safe_parent,
             name_offset,
             name_len,
             ext_hash,
-            size,
-            modified,
-            file_ref,
+            size: if is_dir { 0 } else { input.size },
+            modified: input.modified,
+            file_ref: input.file_ref,
         });
-        self.ref_to_idx.insert((volume_idx, file_ref), idx);
+        self.ref_to_idx
+            .insert((input.volume_idx, input.file_ref), idx);
         self.live_count += 1;
         idx
     }
 
     pub fn remove_by_ref(&mut self, volume_idx: u16, file_ref: u64) -> bool {
         if let Some(&idx) = self.ref_to_idx.get(&(volume_idx, file_ref)) {
-            let entry = &mut self.records[idx as usize];
-            if !entry.is_tombstone() {
-                entry.flags |= FLAG_TOMBSTONE;
-                self.live_count = self.live_count.saturating_sub(1);
-                return true;
+            if let Some(entry) = self.records.get_mut(idx as usize) {
+                if !entry.is_tombstone() {
+                    entry.flags |= FLAG_TOMBSTONE;
+                    self.live_count = self.live_count.saturating_sub(1);
+                    return true;
+                }
             }
         }
         false
     }
 
+    /// Removes all entries belonging to a volume before rescanning it (e.g. after USN journal reset).
+    pub fn tombstone_volume(&mut self, volume_idx: u16) {
+        for rec in &mut self.records {
+            if rec.volume_idx == volume_idx && !rec.is_tombstone() {
+                rec.flags |= FLAG_TOMBSTONE;
+                self.live_count = self.live_count.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Single source of truth for applying an incremental [`IndexDelta`] in both the NTFS service
+    /// and the desktop client.
+    pub fn apply_delta(&mut self, delta: &IndexDelta) {
+        match delta {
+            IndexDelta::Upsert {
+                volume,
+                file_ref,
+                parent_ref,
+                name,
+                flags,
+                size,
+                modified,
+            } => {
+                let vol_idx = self.add_volume(volume.as_str());
+                let parent_idx = self
+                    .ref_to_idx
+                    .get(&(vol_idx, *parent_ref))
+                    .copied()
+                    .filter(|&p| {
+                        self.records
+                            .get(p as usize)
+                            .is_some_and(|r| !r.is_tombstone())
+                    })
+                    .unwrap_or(u32::MAX);
+                self.insert_entry(EntryInput {
+                    volume_idx: vol_idx,
+                    file_ref: *file_ref,
+                    parent_idx,
+                    name,
+                    flags: *flags,
+                    size: *size,
+                    modified: *modified,
+                });
+            }
+            IndexDelta::Delete { volume, file_ref } => {
+                let vol_idx = self.add_volume(volume.as_str());
+                self.remove_by_ref(vol_idx, *file_ref);
+            }
+        }
+    }
+
+    pub fn apply_deltas(&mut self, deltas: &[IndexDelta]) {
+        for delta in deltas {
+            self.apply_delta(delta);
+        }
+    }
+
+    /// Returns true when tombstones or dead arena bytes justify running [`ArenaIndex::compact`].
+    pub fn needs_compaction(&self) -> bool {
+        let total = self.records.len();
+        if total < 4_096 {
+            return false;
+        }
+        let tombstones = total.saturating_sub(self.live_count);
+        if tombstones * 4 >= total {
+            return true;
+        }
+        let live_name_bytes: usize = self
+            .records
+            .iter()
+            .filter(|r| !r.is_tombstone())
+            .map(|r| r.name_len as usize)
+            .sum();
+        self.names_arena.len()
+            > live_name_bytes
+                .saturating_mul(2)
+                .saturating_add(8 * 1024 * 1024)
+    }
+
+    /// Reclaims tombstoned records and orphaned strings in `names_arena`, remapping `parent_idx`
+    /// and `ref_to_idx` in place.
+    pub fn compact(&mut self) {
+        let old_len = self.records.len();
+        let mut old_to_new = vec![u32::MAX; old_len];
+        let mut new_records = Vec::with_capacity(self.live_count);
+        let mut new_arena = Vec::with_capacity(self.live_count.saturating_mul(20));
+
+        for (old_i, rec) in self.records.iter().enumerate() {
+            if rec.is_tombstone() {
+                continue;
+            }
+            let new_i = new_records.len() as u32;
+            old_to_new[old_i] = new_i;
+
+            let name = self.name_of(old_i as u32);
+            let name_offset = new_arena.len() as u32;
+            let name_len = name.len().min(u16::MAX as usize) as u16;
+            new_arena.extend_from_slice(&name.as_bytes()[..name_len as usize]);
+
+            let mut updated = *rec;
+            updated.name_offset = name_offset;
+            updated.name_len = name_len;
+            new_records.push(updated);
+        }
+
+        let mut new_ref_to_idx =
+            FxHashMap::with_capacity_and_hasher(new_records.len(), Default::default());
+
+        for (new_i, rec) in new_records.iter_mut().enumerate() {
+            if rec.parent_idx != u32::MAX {
+                let mapped = old_to_new
+                    .get(rec.parent_idx as usize)
+                    .copied()
+                    .unwrap_or(u32::MAX);
+                rec.parent_idx = if mapped == new_i as u32 {
+                    u32::MAX
+                } else {
+                    mapped
+                };
+            }
+            new_ref_to_idx.insert((rec.volume_idx, rec.file_ref), new_i as u32);
+        }
+
+        self.live_count = new_records.len();
+        self.records = new_records;
+        self.names_arena = new_arena;
+        self.ref_to_idx = new_ref_to_idx;
+    }
+
+    /// Validates all internal invariants so untrusted or corrupted snapshots/IPC payloads
+    /// can never cause out-of-bounds panics during lookup or search.
+    pub fn validate(&self) -> Result<()> {
+        let mut computed_live = 0usize;
+        let rec_len = self.records.len();
+        let arena_len = self.names_arena.len();
+        let vol_len = self.volumes.len();
+
+        for (i, rec) in self.records.iter().enumerate() {
+            if !rec.is_tombstone() {
+                computed_live += 1;
+            }
+            if vol_len > 0 && (rec.volume_idx as usize) >= vol_len {
+                bail!(
+                    "Record {i} has out-of-bounds volume_idx {} (volumes: {vol_len})",
+                    rec.volume_idx
+                );
+            }
+            let start = rec.name_offset as usize;
+            let end = start
+                .checked_add(rec.name_len as usize)
+                .context("Record name range overflow")?;
+            if end > arena_len {
+                bail!("Record {i} name slice [{start}..{end}] exceeds names_arena len {arena_len}");
+            }
+            if rec.parent_idx != u32::MAX && (rec.parent_idx as usize) >= rec_len {
+                bail!(
+                    "Record {i} has out-of-bounds parent_idx {} (records: {rec_len})",
+                    rec.parent_idx
+                );
+            }
+        }
+
+        if computed_live != self.live_count {
+            bail!(
+                "Index live_count mismatch: stored {}, counted {computed_live}",
+                self.live_count
+            );
+        }
+
+        for (&(vol, _), &idx) in &self.ref_to_idx {
+            if (idx as usize) >= rec_len {
+                bail!("ref_to_idx points to out-of-bounds record {idx}");
+            }
+            if vol_len > 0 && (vol as usize) >= vol_len {
+                bail!("ref_to_idx references out-of-bounds volume {vol}");
+            }
+        }
+
+        Ok(())
+    }
+
     #[inline]
     pub fn name_of(&self, idx: u32) -> &str {
-        let entry = &self.records[idx as usize];
+        let Some(entry) = self.records.get(idx as usize) else {
+            return "";
+        };
         let start = entry.name_offset as usize;
-        let end = start + entry.name_len as usize;
-        std::str::from_utf8(&self.names_arena[start..end]).unwrap_or("")
+        let Some(end) = start.checked_add(entry.name_len as usize) else {
+            return "";
+        };
+        let Some(bytes) = self.names_arena.get(start..end) else {
+            return "";
+        };
+        std::str::from_utf8(bytes).unwrap_or("")
     }
 
     #[inline]
     pub fn ext_of(&self, idx: u32) -> &str {
-        let entry = &self.records[idx as usize];
+        let Some(entry) = self.records.get(idx as usize) else {
+            return "";
+        };
         if entry.is_dir() {
             return "";
         }
@@ -171,21 +458,30 @@ impl ArenaIndex {
         }
     }
 
-    /// Reconstructs the full path on demand by walking `parent_idx` links.
+    /// Reconstructs the full path on demand by walking `parent_idx` links (cycle-safe).
     pub fn full_path_of(&self, idx: u32) -> String {
-        let mut segments: Vec<&str> = Vec::with_capacity(12);
-        let mut cur = idx;
-        let mut depth = 0;
+        let Some(first) = self.records.get(idx as usize) else {
+            return String::new();
+        };
+        let vol_idx = first.volume_idx as usize;
 
-        let vol_idx = self.records[idx as usize].volume_idx as usize;
-        while cur != u32::MAX && depth < 256 {
-            let entry = &self.records[cur as usize];
+        let mut segments: Vec<&str> = Vec::with_capacity(12);
+        let mut visited: Vec<u32> = Vec::with_capacity(12);
+        let mut cur = idx;
+
+        while cur != u32::MAX && visited.len() < 256 {
+            if visited.contains(&cur) {
+                break;
+            }
+            let Some(entry) = self.records.get(cur as usize) else {
+                break;
+            };
+            visited.push(cur);
             let name = self.name_of(cur);
             if !name.is_empty() {
                 segments.push(name);
             }
             cur = entry.parent_idx;
-            depth += 1;
         }
 
         let root = self
@@ -207,9 +503,12 @@ impl ArenaIndex {
     }
 
     pub fn parent_path_of(&self, idx: u32) -> String {
-        let parent = self.records[idx as usize].parent_idx;
-        if parent == u32::MAX {
-            let vol_idx = self.records[idx as usize].volume_idx as usize;
+        let Some(entry) = self.records.get(idx as usize) else {
+            return String::new();
+        };
+        let parent = entry.parent_idx;
+        if parent == u32::MAX || parent == idx {
+            let vol_idx = entry.volume_idx as usize;
             return self
                 .volumes
                 .get(vol_idx)
@@ -219,20 +518,59 @@ impl ArenaIndex {
         self.full_path_of(parent)
     }
 
-    pub fn save_snapshot(&self, path: &Path) -> anyhow::Result<()> {
+    /// Atomically persists a versioned snapshot to `path` via a temporary sibling file.
+    pub fn save_snapshot(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let file = File::create(path)?;
-        let writer = BufWriter::with_capacity(1024 * 1024, file);
-        bincode::serialize_into(writer, self)?;
+        let tmp_name = format!(
+            "{}.{}.tmp",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("index.bin"),
+            std::process::id()
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+
+        let write_result = (|| -> Result<()> {
+            let file = File::create(&tmp_path)?;
+            let mut writer = BufWriter::with_capacity(1024 * 1024, file);
+            writer.write_all(&SNAPSHOT_MAGIC)?;
+            bincode::DefaultOptions::new()
+                .with_limit(MAX_SNAPSHOT_BYTES)
+                .serialize_into(&mut writer, self)?;
+            writer.flush()?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        std::fs::rename(&tmp_path, path)?;
         Ok(())
     }
 
-    pub fn load_snapshot(path: &Path) -> anyhow::Result<Self> {
+    /// Loads, bounds-checks, and validates a versioned snapshot from disk.
+    pub fn load_snapshot(path: &Path) -> Result<Self> {
         let file = File::open(path)?;
-        let reader = BufReader::with_capacity(1024 * 1024, file);
-        let idx: Self = bincode::deserialize_from(reader)?;
+        let file_len = file.metadata()?.len();
+        if file_len > MAX_SNAPSHOT_BYTES {
+            bail!("Snapshot size {file_len} exceeds safety limit {MAX_SNAPSHOT_BYTES}");
+        }
+
+        let mut reader = BufReader::with_capacity(1024 * 1024, file);
+        let mut magic = [0u8; 8];
+        reader.read_exact(&mut magic)?;
+        if magic != SNAPSHOT_MAGIC {
+            bail!("Unsupported or legacy snapshot header");
+        }
+
+        let idx: Self = bincode::DefaultOptions::new()
+            .with_limit(MAX_SNAPSHOT_BYTES)
+            .deserialize_from(reader)?;
+        idx.validate().context("Corrupted index snapshot")?;
         Ok(idx)
     }
 }
@@ -240,14 +578,39 @@ impl ArenaIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn test_arena_insert_path_and_remove() {
         let mut idx = ArenaIndex::new();
         let vol = idx.add_volume("C:\\");
-        let dir_idx = idx.insert_entry(vol, 10, u32::MAX, "Users", FLAG_IS_DIR, 0, 1000);
-        let sub_idx = idx.insert_entry(vol, 20, dir_idx, "alice", FLAG_IS_DIR, 0, 1000);
-        let file_idx = idx.insert_entry(vol, 30, sub_idx, "notes.txt", 0, 4096, 2000);
+        let dir_idx = idx.insert_entry(EntryInput {
+            volume_idx: vol,
+            file_ref: 10,
+            parent_idx: u32::MAX,
+            name: "Users",
+            flags: FLAG_IS_DIR,
+            size: 0,
+            modified: 1000,
+        });
+        let sub_idx = idx.insert_entry(EntryInput {
+            volume_idx: vol,
+            file_ref: 20,
+            parent_idx: dir_idx,
+            name: "alice",
+            flags: FLAG_IS_DIR,
+            size: 0,
+            modified: 1000,
+        });
+        let file_idx = idx.insert_entry(EntryInput {
+            volume_idx: vol,
+            file_ref: 30,
+            parent_idx: sub_idx,
+            name: "notes.txt",
+            flags: 0,
+            size: 4096,
+            modified: 2000,
+        });
 
         assert_eq!(idx.live_count, 3);
         assert_eq!(idx.name_of(file_idx), "notes.txt");
@@ -255,8 +618,139 @@ mod tests {
         assert_eq!(idx.full_path_of(file_idx), r"C:\Users\alice\notes.txt");
         assert_eq!(idx.parent_path_of(file_idx), r"C:\Users\alice");
 
+        // Re-inserting with identical name reuses arena bytes (no memory leak)
+        let arena_before = idx.names_arena.len();
+        idx.insert_entry(EntryInput {
+            volume_idx: vol,
+            file_ref: 30,
+            parent_idx: sub_idx,
+            name: "notes.txt",
+            flags: 0,
+            size: 8192,
+            modified: 3000,
+        });
+        assert_eq!(idx.names_arena.len(), arena_before);
+        assert_eq!(idx.records[file_idx as usize].size, 8192);
+
         assert!(idx.remove_by_ref(vol, 30));
         assert_eq!(idx.live_count, 2);
         assert!(idx.records[file_idx as usize].is_tombstone());
+        assert!(idx.validate().is_ok());
+    }
+
+    #[test]
+    fn test_compact_reclaims_tombstones_and_remaps_parents() {
+        let mut idx = ArenaIndex::new();
+        let vol = idx.add_volume("C:\\");
+        let dead = idx.insert_entry(EntryInput {
+            volume_idx: vol,
+            file_ref: 1,
+            parent_idx: u32::MAX,
+            name: "temporary_deleted_dir",
+            flags: FLAG_IS_DIR,
+            size: 0,
+            modified: 100,
+        });
+        let root = idx.insert_entry(EntryInput {
+            volume_idx: vol,
+            file_ref: 2,
+            parent_idx: u32::MAX,
+            name: "src",
+            flags: FLAG_IS_DIR,
+            size: 0,
+            modified: 100,
+        });
+        idx.insert_entry(EntryInput {
+            volume_idx: vol,
+            file_ref: 3,
+            parent_idx: root,
+            name: "lib.rs",
+            flags: 0,
+            size: 500,
+            modified: 200,
+        });
+
+        assert!(idx.remove_by_ref(vol, 1));
+        assert_eq!(dead, 0);
+        idx.compact();
+
+        assert_eq!(idx.records.len(), 2);
+        assert_eq!(idx.live_count, 2);
+        assert!(idx.validate().is_ok());
+        let lib_idx = *idx.ref_to_idx.get(&(vol, 3)).unwrap();
+        assert_eq!(idx.full_path_of(lib_idx), r"C:\src\lib.rs");
+        assert!(!idx.names_arena.windows(9).any(|w| w == b"temporary"));
+    }
+
+    #[test]
+    fn test_validate_catches_corrupted_offsets_and_cycle_safe_paths() {
+        let mut idx = ArenaIndex::new();
+        let vol = idx.add_volume("C:\\");
+        let a = idx.insert_entry(EntryInput {
+            volume_idx: vol,
+            file_ref: 1,
+            parent_idx: u32::MAX,
+            name: "a",
+            flags: FLAG_IS_DIR,
+            size: 0,
+            modified: 0,
+        });
+        let b = idx.insert_entry(EntryInput {
+            volume_idx: vol,
+            file_ref: 2,
+            parent_idx: a,
+            name: "b",
+            flags: FLAG_IS_DIR,
+            size: 0,
+            modified: 0,
+        });
+        // Introduce an artificial parent cycle and verify full_path_of terminates safely.
+        idx.records[a as usize].parent_idx = b;
+        let p = idx.full_path_of(b);
+        assert!(!p.is_empty());
+
+        // Corrupt name_offset out of bounds and ensure validate() catches it.
+        idx.records[b as usize].name_offset = 999_999;
+        assert!(idx.validate().is_err());
+        assert_eq!(idx.name_of(b), "");
+    }
+
+    #[test]
+    fn test_snapshot_atomic_roundtrip_and_reject_corrupt() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "hyper_explorer_snap_test_{}_{nanos}",
+            std::process::id()
+        ));
+        let path = dir.join("index.bin");
+
+        let mut idx = ArenaIndex::new();
+        let vol = idx.add_volume("C:\\");
+        idx.insert_entry(EntryInput {
+            volume_idx: vol,
+            file_ref: 42,
+            parent_idx: u32::MAX,
+            name: "report.pdf",
+            flags: 0,
+            size: 1024,
+            modified: 1_700_000_000,
+        });
+
+        idx.save_snapshot(&path).unwrap();
+        // Save a second time to verify atomic overwrite works on Windows.
+        idx.save_snapshot(&path).unwrap();
+
+        let loaded = ArenaIndex::load_snapshot(&path).unwrap();
+        assert_eq!(loaded.live_count, 1);
+        assert_eq!(loaded.full_path_of(0), r"C:\report.pdf");
+
+        // Corrupt header must be rejected cleanly.
+        std::fs::write(&path, b"BAD_MAGIC_BYTES").unwrap();
+        assert!(ArenaIndex::load_snapshot(&path).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

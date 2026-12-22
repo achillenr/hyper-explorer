@@ -1,19 +1,35 @@
-use anyhow::Result;
-use indexer_core::ipc::{IndexDelta, ServiceMessage, PIPE_NAME};
-use indexer_core::ntfs::{enumerate_ntfs_drives, poll_usn_journal, scan_volume_mft, UsnEvent};
+use anyhow::{Context, Result};
+use crossbeam_channel::{bounded, RecvTimeoutError, Sender, TrySendError};
+use indexer_core::ipc::{encode_frame, IndexDelta, ServiceMessageRef, PIPE_NAME};
+use indexer_core::ntfs::{
+    enumerate_ntfs_drives, poll_usn_journal, scan_volume_mft, UsnEvent, UsnPollOutcome,
+};
 use indexer_core::ArenaIndex;
 use std::ffi::OsString;
+use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
-use tracing::{error, info};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, UNIX_EPOCH};
+use tracing::{error, info, warn};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
-use windows::Win32::Storage::FileSystem::{FlushFileBuffers, WriteFile, PIPE_ACCESS_OUTBOUND};
-use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
-    PIPE_WAIT,
+use windows::Win32::Foundation::{
+    CloseHandle, LocalFree, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
+use windows::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+use windows::Win32::Storage::FileSystem::{
+    FlushFileBuffers, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+    PIPE_ACCESS_OUTBOUND,
+};
+use windows::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+};
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_service::service::{
     ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType,
 };
@@ -21,8 +37,77 @@ use windows_service::service_control_handler::{self, ServiceControlHandlerResult
 use windows_service::{define_windows_service, service_dispatcher};
 
 const SERVICE_NAME: &str = "HyperExplorerNTFS";
+/// Explicit DACL: SYSTEM and Administrators have full access; local Authenticated Users
+/// receive read-only access so non-elevated `explorer-app` can read the index while remote
+/// or unprivileged processes cannot write or tamper with the pipe.
+const PIPE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;AU)";
+const CLIENT_QUEUE_CAPACITY: usize = 256;
 
 define_windows_service!(ffi_service_main, service_main);
+
+struct SendHandle(HANDLE);
+// SAFETY: Windows pipe HANDLEs are kernel objects safe to transfer across threads once owned exclusively.
+unsafe impl Send for SendHandle {}
+
+struct PipeSecurity {
+    sd: PSECURITY_DESCRIPTOR,
+}
+
+impl PipeSecurity {
+    fn new() -> Result<Self> {
+        let wide_sddl: Vec<u16> = std::ffi::OsStr::new(PIPE_SDDL)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(wide_sddl.as_ptr()),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+        }
+        .context("Failed to build Named Pipe SDDL security descriptor")?;
+        Ok(Self { sd })
+    }
+
+    fn as_attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.sd.0,
+            bInheritHandle: false.into(),
+        }
+    }
+}
+
+impl Drop for PipeSecurity {
+    fn drop(&mut self) {
+        if !self.sd.0.is_null() {
+            unsafe {
+                let _ = LocalFree(HLOCAL(self.sd.0));
+            }
+        }
+    }
+}
+
+type ClientList = Arc<Mutex<Vec<(u64, Sender<Arc<Vec<u8>>>)>>>;
+
+fn broadcast_frame(clients: &ClientList, frame: Arc<Vec<u8>>) {
+    let mut guard = clients.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|(_, tx)| match tx.try_send(frame.clone()) {
+        Ok(()) => true,
+        Err(TrySendError::Full(_)) => {
+            warn!("Dropping slow IPC client whose delta queue filled up");
+            false
+        }
+        Err(TrySendError::Disconnected(_)) => false,
+    });
+}
+
+fn has_connected_clients(clients: &ClientList) -> bool {
+    !clients.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
@@ -83,7 +168,7 @@ fn service_main(_arguments: Vec<OsString>) {
 }
 
 fn run_service_loop(running: Arc<AtomicBool>) -> Result<()> {
-    let mut index = ArenaIndex::new();
+    let mut index = ArenaIndex::with_capacity(250_000);
     let drives = enumerate_ntfs_drives();
     info!("Detected NTFS drives: {:?}", drives);
 
@@ -96,24 +181,128 @@ fn run_service_loop(running: Arc<AtomicBool>) -> Result<()> {
     }
 
     let shared_index = Arc::new(RwLock::new(index));
-    let (delta_tx, delta_rx) = std::sync::mpsc::channel::<Vec<IndexDelta>>();
+    let clients: ClientList = Arc::new(Mutex::new(Vec::new()));
 
     // Background USN Journal watcher thread
     let watcher_index = shared_index.clone();
+    let watcher_clients = clients.clone();
     let watcher_running = running.clone();
-    std::thread::spawn(move || {
-        while watcher_running.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(250));
-            let mut cursors = {
-                let guard = watcher_index.read().unwrap();
-                guard.usn_cursors.clone()
-            };
+    let watcher_handle = std::thread::spawn(move || {
+        run_usn_watcher(watcher_index, watcher_clients, watcher_running);
+    });
 
-            let mut deltas = Vec::new();
-            for (drive, next_usn, journal_id) in &mut cursors {
-                if let Ok((updated_usn, events)) = poll_usn_journal(drive, *journal_id, *next_usn) {
+    // Hardened Named Pipe server loop (multi-client + OVERLAPPED clean shutdown)
+    let pipe_security = PipeSecurity::new()?;
+    let wide_pipe: Vec<u16> = std::ffi::OsStr::new(PIPE_NAME)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let connect_event = unsafe { CreateEventW(None, true, false, None) }
+        .context("Failed to create connect event")?;
+
+    let mut is_first_instance = true;
+    let mut next_client_id: u64 = 1;
+    while running.load(Ordering::Relaxed) {
+        let mut open_mode = PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED;
+        if is_first_instance {
+            // Prevents pipe squatting / MitM by refusing to attach to a pre-existing rogue pipe.
+            open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+        }
+        let sa = pipe_security.as_attributes();
+        let pipe = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(wide_pipe.as_ptr()),
+                open_mode,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                PIPE_UNLIMITED_INSTANCES,
+                1024 * 1024,
+                64 * 1024,
+                0,
+                Some(&sa),
+            )
+        };
+
+        if pipe == INVALID_HANDLE_VALUE {
+            if is_first_instance {
+                error!(
+                    "Failed to create first instance of {PIPE_NAME} (possible pipe squatting or duplicate service)"
+                );
+            }
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
+        }
+        is_first_instance = false;
+
+        match wait_for_pipe_client(pipe, connect_event, &running) {
+            Ok(true) => {
+                let client_id = next_client_id;
+                next_client_id = next_client_id.wrapping_add(1);
+                let send_pipe = SendHandle(pipe);
+                let client_index = shared_index.clone();
+                let client_list = clients.clone();
+                let client_running = running.clone();
+                std::thread::spawn(move || {
+                    handle_client(
+                        client_id,
+                        send_pipe,
+                        client_index,
+                        client_list,
+                        client_running,
+                    );
+                });
+            }
+            Ok(false) => {
+                unsafe {
+                    let _ = CloseHandle(pipe);
+                }
+                break;
+            }
+            Err(e) => {
+                warn!("ConnectNamedPipe error: {e:?}");
+                unsafe {
+                    let _ = CloseHandle(pipe);
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+
+    unsafe {
+        let _ = CloseHandle(connect_event);
+    }
+    let _ = watcher_handle.join();
+    Ok(())
+}
+
+fn run_usn_watcher(
+    shared_index: Arc<RwLock<ArenaIndex>>,
+    clients: ClientList,
+    running: Arc<AtomicBool>,
+) {
+    while running.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(250));
+        if !running.load(Ordering::Relaxed) {
+            break;
+        }
+
+        let mut cursors = {
+            let guard = shared_index.read().unwrap_or_else(|e| e.into_inner());
+            guard.usn_cursors.clone()
+        };
+
+        let mut cursors_changed = false;
+        let mut invalidated_drives: Vec<String> = Vec::new();
+        let mut deltas: Vec<IndexDelta> = Vec::new();
+
+        for (drive, next_usn, journal_id) in &mut cursors {
+            match poll_usn_journal(drive, *journal_id, *next_usn) {
+                Ok(UsnPollOutcome::Events {
+                    next_usn: updated_usn,
+                    events,
+                }) => {
                     if updated_usn != *next_usn {
                         *next_usn = updated_usn;
+                        cursors_changed = true;
                         for ev in events {
                             match ev {
                                 UsnEvent::CreateOrUpdate {
@@ -121,6 +310,7 @@ fn run_service_loop(running: Arc<AtomicBool>) -> Result<()> {
                                     parent_ref,
                                     name,
                                     flags,
+                                    modified,
                                 } => {
                                     deltas.push(IndexDelta::Upsert {
                                         volume: drive.clone(),
@@ -128,6 +318,8 @@ fn run_service_loop(running: Arc<AtomicBool>) -> Result<()> {
                                         parent_ref,
                                         name,
                                         flags,
+                                        size: 0,
+                                        modified,
                                     });
                                 }
                                 UsnEvent::Delete { file_ref } => {
@@ -140,138 +332,265 @@ fn run_service_loop(running: Arc<AtomicBool>) -> Result<()> {
                         }
                     }
                 }
-            }
-
-            if !deltas.is_empty() {
-                {
-                    let mut guard = watcher_index.write().unwrap();
-                    guard.usn_cursors = cursors;
-                    for d in &deltas {
-                        match d {
-                            IndexDelta::Upsert {
-                                volume,
-                                file_ref,
-                                parent_ref,
-                                name,
-                                flags,
-                            } => {
-                                let vol_idx = guard.add_volume(volume);
-                                let parent_idx = guard
-                                    .ref_to_idx
-                                    .get(&(vol_idx, *parent_ref))
-                                    .copied()
-                                    .unwrap_or(u32::MAX);
-                                guard.insert_entry(
-                                    vol_idx,
-                                    *file_ref,
-                                    parent_idx,
-                                    name,
-                                    *flags,
-                                    0,
-                                    0,
-                                );
-                            }
-                            IndexDelta::Delete { volume, file_ref } => {
-                                let vol_idx = guard.add_volume(volume);
-                                guard.remove_by_ref(vol_idx, *file_ref);
-                            }
-                        }
-                    }
+                Ok(UsnPollOutcome::JournalInvalidated) => {
+                    warn!("USN journal invalidated on {drive}; scheduling full volume rescan");
+                    invalidated_drives.push(drive.clone());
                 }
-                let _ = delta_tx.send(deltas);
+                Err(e) => {
+                    warn!("USN poll error on {drive}: {e:?}");
+                }
             }
         }
-    });
 
-    // Named Pipe server loop
-    let wide_pipe: Vec<u16> = std::ffi::OsStr::new(PIPE_NAME)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    use std::os::windows::ffi::OsStrExt;
-
-    while running.load(Ordering::Relaxed) {
-        let pipe = unsafe {
-            CreateNamedPipeW(
-                PCWSTR(wide_pipe.as_ptr()),
-                PIPE_ACCESS_OUTBOUND,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                4,
-                1024 * 1024,
-                64 * 1024,
-                0,
-                None,
-            )
-        };
-
-        if pipe == INVALID_HANDLE_VALUE {
-            std::thread::sleep(Duration::from_secs(1));
+        if !invalidated_drives.is_empty() {
+            let mut guard = shared_index.write().unwrap_or_else(|e| e.into_inner());
+            for drive in &invalidated_drives {
+                let vol_idx = guard.add_volume(drive.as_str());
+                guard.tombstone_volume(vol_idx);
+                if let Err(e) = scan_volume_mft(drive, &mut guard) {
+                    error!("Volume rescan failed for {drive}: {e:?}");
+                } else {
+                    info!("Rescanned volume {drive} (live: {})", guard.live_count);
+                }
+            }
+            if guard.needs_compaction() {
+                guard.compact();
+            }
+            if has_connected_clients(&clients) {
+                if let Ok(frame) = encode_frame(&ServiceMessageRef::FullSnapshot(&guard)) {
+                    drop(guard);
+                    broadcast_frame(&clients, Arc::new(frame));
+                }
+            }
             continue;
         }
 
-        let connected = unsafe { ConnectNamedPipe(pipe, None) }.is_ok();
-        if connected {
-            // Send full snapshot
-            let snapshot_bytes = {
-                let guard = shared_index.read().unwrap();
-                bincode::serialize(&ServiceMessage::FullSnapshot(guard.clone()))
-            };
-            if let Ok(payload) = snapshot_bytes {
-                let _ = write_framed(pipe, &payload);
+        if cursors_changed || !deltas.is_empty() {
+            let mut guard = shared_index.write().unwrap_or_else(|e| e.into_inner());
+            // Always persist advanced USN cursors even when `deltas` is empty so we never
+            // re-read the same journal records endlessly.
+            if cursors_changed {
+                guard.usn_cursors = cursors;
             }
 
-            // Stream delta batches until client disconnects
-            while running.load(Ordering::Relaxed) {
-                match delta_rx.recv_timeout(Duration::from_secs(2)) {
-                    Ok(batch) => {
-                        if let Ok(payload) = bincode::serialize(&ServiceMessage::DeltaBatch(batch)) {
-                            if write_framed(pipe, &payload).is_err() {
-                                break;
+            if !deltas.is_empty() {
+                // Apply deltas first so parent paths can be resolved, then enrich real file sizes.
+                for d in &mut deltas {
+                    guard.apply_delta(d);
+                    if let IndexDelta::Upsert {
+                        volume,
+                        file_ref,
+                        size,
+                        modified,
+                        ..
+                    } = d
+                    {
+                        let vol_idx = guard.add_volume(volume.as_str());
+                        if let Some(&idx) = guard.ref_to_idx.get(&(vol_idx, *file_ref)) {
+                            if !guard.records[idx as usize].is_dir() {
+                                let full_path = guard.full_path_of(idx);
+                                if let Ok(meta) = std::fs::metadata(&full_path) {
+                                    let real_size = meta.len();
+                                    let real_mtime = meta
+                                        .modified()
+                                        .ok()
+                                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                        .map(|dur| dur.as_secs() as i64)
+                                        .unwrap_or(*modified);
+                                    *size = real_size;
+                                    *modified = real_mtime;
+                                    guard.records[idx as usize].size = real_size;
+                                    if real_mtime > 0 {
+                                        guard.records[idx as usize].modified = real_mtime;
+                                    }
+                                }
                             }
                         }
                     }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        if let Ok(payload) = bincode::serialize(&ServiceMessage::Heartbeat) {
-                            if write_framed(pipe, &payload).is_err() {
-                                break;
-                            }
-                        }
+                }
+
+                if guard.needs_compaction() {
+                    info!(
+                        "Compacting ArenaIndex (records: {}, live: {})",
+                        guard.records.len(),
+                        guard.live_count
+                    );
+                    guard.compact();
+                }
+
+                drop(guard);
+
+                // Only serialize & broadcast when at least one client is actually listening.
+                if has_connected_clients(&clients) {
+                    if let Ok(frame) = encode_frame(&ServiceMessageRef::DeltaBatch(&deltas)) {
+                        broadcast_frame(&clients, Arc::new(frame));
                     }
-                    Err(_) => break,
                 }
             }
+        }
+    }
+}
 
-            unsafe {
-                let _ = DisconnectNamedPipe(pipe);
+fn wait_for_pipe_client(pipe: HANDLE, event: HANDLE, running: &AtomicBool) -> Result<bool> {
+    unsafe { ResetEvent(event) }?;
+    let mut overlapped = OVERLAPPED {
+        hEvent: event,
+        ..Default::default()
+    };
+
+    match unsafe { ConnectNamedPipe(pipe, Some(&mut overlapped)) } {
+        Ok(()) => return Ok(true),
+        Err(err) => {
+            let hr = err.code();
+            if hr == ERROR_PIPE_CONNECTED.to_hresult() {
+                return Ok(true);
+            }
+            if hr != ERROR_IO_PENDING.to_hresult() {
+                return Err(err.into());
             }
         }
+    }
 
+    loop {
+        if !running.load(Ordering::Relaxed) {
+            unsafe {
+                let _ = CancelIoEx(pipe, Some(&overlapped));
+            }
+            return Ok(false);
+        }
+        let wait = unsafe { WaitForSingleObject(event, 250) };
+        if wait == WAIT_OBJECT_0 {
+            let mut transferred = 0u32;
+            unsafe { GetOverlappedResult(pipe, &overlapped, &mut transferred, false) }?;
+            return Ok(true);
+        } else if wait != WAIT_TIMEOUT {
+            unsafe {
+                let _ = CancelIoEx(pipe, Some(&overlapped));
+            }
+            anyhow::bail!("WaitForSingleObject failed while awaiting pipe client");
+        }
+    }
+}
+
+fn handle_client(
+    client_id: u64,
+    pipe: SendHandle,
+    shared_index: Arc<RwLock<ArenaIndex>>,
+    clients: ClientList,
+    running: Arc<AtomicBool>,
+) {
+    let pipe = pipe.0;
+    let Ok(write_event) = (unsafe { CreateEventW(None, true, false, None) }) else {
         unsafe {
+            let _ = DisconnectNamedPipe(pipe);
             let _ = CloseHandle(pipe);
+        }
+        return;
+    };
+
+    // Register client channel BEFORE taking the snapshot so no deltas occurring during
+    // serialization are lost, and no pre-snapshot historical backlog ever builds up.
+    let (tx, rx) = bounded::<Arc<Vec<u8>>>(CLIENT_QUEUE_CAPACITY);
+    {
+        let mut list = clients.lock().unwrap_or_else(|e| e.into_inner());
+        list.push((client_id, tx));
+    }
+
+    // Zero-clone snapshot serialization under read lock.
+    let snapshot_frame = {
+        let guard = shared_index.read().unwrap_or_else(|e| e.into_inner());
+        encode_frame(&ServiceMessageRef::FullSnapshot(&guard))
+    };
+
+    let heartbeat_frame = encode_frame(&ServiceMessageRef::Heartbeat).ok();
+
+    if let Ok(frame) = snapshot_frame {
+        if write_all_overlapped(pipe, write_event, &frame, &running).is_ok() {
+            while running.load(Ordering::Relaxed) {
+                match rx.recv_timeout(Duration::from_secs(2)) {
+                    Ok(batch_frame) => {
+                        if write_all_overlapped(pipe, write_event, &batch_frame, &running).is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        if let Some(ref hb) = heartbeat_frame {
+                            if write_all_overlapped(pipe, write_event, hb, &running).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
         }
     }
 
-    Ok(())
-}
-
-fn write_framed(handle: HANDLE, payload: &[u8]) -> Result<()> {
-    let len_bytes = (payload.len() as u32).to_le_bytes();
-    write_all(handle, &len_bytes)?;
-    write_all(handle, payload)?;
-    unsafe {
-        let _ = FlushFileBuffers(handle);
+    {
+        let mut list = clients.lock().unwrap_or_else(|e| e.into_inner());
+        list.retain(|(id, _)| *id != client_id);
     }
-    Ok(())
+    unsafe {
+        let _ = DisconnectNamedPipe(pipe);
+        let _ = CloseHandle(write_event);
+        let _ = CloseHandle(pipe);
+    }
 }
 
-fn write_all(handle: HANDLE, mut data: &[u8]) -> Result<()> {
+fn write_all_overlapped(
+    handle: HANDLE,
+    event: HANDLE,
+    mut data: &[u8],
+    running: &AtomicBool,
+) -> Result<()> {
     while !data.is_empty() {
+        unsafe { ResetEvent(event) }?;
+        let mut overlapped = OVERLAPPED {
+            hEvent: event,
+            ..Default::default()
+        };
         let mut written = 0u32;
-        unsafe { WriteFile(handle, Some(data), Some(&mut written), None) }?;
+
+        let res = unsafe {
+            WriteFile(
+                handle,
+                Some(data),
+                Some(&mut written),
+                Some(&mut overlapped),
+            )
+        };
+        match res {
+            Ok(()) => {}
+            Err(err) if err.code() == ERROR_IO_PENDING.to_hresult() => loop {
+                if !running.load(Ordering::Relaxed) {
+                    unsafe {
+                        let _ = CancelIoEx(handle, Some(&overlapped));
+                    }
+                    anyhow::bail!("Service stopping during pipe write");
+                }
+                let wait = unsafe { WaitForSingleObject(event, 250) };
+                if wait == WAIT_OBJECT_0 {
+                    unsafe { GetOverlappedResult(handle, &overlapped, &mut written, false) }?;
+                    break;
+                } else if wait != WAIT_TIMEOUT {
+                    unsafe {
+                        let _ = CancelIoEx(handle, Some(&overlapped));
+                    }
+                    anyhow::bail!("WaitForSingleObject failed during pipe write");
+                }
+            },
+            Err(err) => return Err(err.into()),
+        }
+
         if written == 0 {
             anyhow::bail!("Zero bytes written to pipe");
         }
         data = &data[written as usize..];
+    }
+
+    unsafe {
+        let _ = FlushFileBuffers(handle);
     }
     Ok(())
 }
