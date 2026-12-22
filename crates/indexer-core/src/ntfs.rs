@@ -119,7 +119,27 @@ pub fn enumerate_ntfs_drives() -> Vec<String> {
     drives
 }
 
-fn open_volume_handle(drive: &str) -> Result<HANDLE> {
+/// RAII wrapper around a Win32 `HANDLE` guaranteeing `CloseHandle` on all exit paths.
+struct OwnedHandle(HANDLE);
+
+impl OwnedHandle {
+    #[inline]
+    fn raw(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn open_volume_handle(drive: &str) -> Result<OwnedHandle> {
     let letter = drive.chars().next().context("Invalid drive string")?;
     if !letter.is_ascii_alphabetic() {
         anyhow::bail!("Invalid drive letter: {drive}");
@@ -142,7 +162,7 @@ fn open_volume_handle(drive: &str) -> Result<HANDLE> {
     if handle == INVALID_HANDLE_VALUE {
         anyhow::bail!("INVALID_HANDLE_VALUE opening {device_path}");
     }
-    Ok(handle)
+    Ok(OwnedHandle(handle))
 }
 
 #[inline]
@@ -219,11 +239,7 @@ where
 /// Reads the entire NTFS Master File Table (MFT) for a volume in seconds with minimal memory overhead.
 pub fn scan_volume_mft(drive: &str, index: &mut ArenaIndex) -> Result<()> {
     let handle = open_volume_handle(drive)?;
-    let result = scan_volume_mft_inner(handle, drive, index);
-    unsafe {
-        let _ = CloseHandle(handle);
-    }
-    result
+    scan_volume_mft_inner(handle.raw(), drive, index)
 }
 
 fn scan_volume_mft_inner(handle: HANDLE, drive: &str, index: &mut ArenaIndex) -> Result<()> {
@@ -340,11 +356,7 @@ fn scan_volume_mft_inner(handle: HANDLE, drive: &str, index: &mut ArenaIndex) ->
 /// and coalescing redundant events for the same file reference.
 pub fn poll_usn_journal(drive: &str, journal_id: u64, next_usn: i64) -> Result<UsnPollOutcome> {
     let handle = open_volume_handle(drive)?;
-    let res = poll_usn_inner(handle, journal_id, next_usn);
-    unsafe {
-        let _ = CloseHandle(handle);
-    }
-    res
+    poll_usn_inner(handle.raw(), journal_id, next_usn)
 }
 
 fn poll_usn_inner(handle: HANDLE, journal_id: u64, next_usn: i64) -> Result<UsnPollOutcome> {

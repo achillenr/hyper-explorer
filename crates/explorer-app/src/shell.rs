@@ -52,7 +52,15 @@ pub fn validate_new_filename(raw: &str) -> Result<&str> {
         bail!("Un nom Windows ne peut pas se terminer par un point ou un espace");
     }
     for ch in name.chars() {
-        if ch < '\x20' || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+        let is_bidi_control = matches!(
+            ch,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        );
+        if ch < '\x20'
+            || ch == '\x7F'
+            || is_bidi_control
+            || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+        {
             bail!("Caractère interdit dans le nom de fichier : {ch:?}");
         }
     }
@@ -137,16 +145,23 @@ pub fn reveal_in_windows_explorer(path: &Path) -> Result<()> {
         let should_uninit = co_hr == S_OK || co_hr == S_FALSE;
 
         let pidl = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
-        let result = if pidl.is_null() {
+        struct OwnedPidl(*mut windows::Win32::UI::Shell::Common::ITEMIDLIST);
+        impl Drop for OwnedPidl {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe { ILFree(Some(self.0)) };
+                }
+            }
+        }
+        let pidl_guard = OwnedPidl(pidl);
+        let result = if pidl_guard.0.is_null() {
             Err(anyhow::anyhow!(
                 "Impossible de localiser {}",
                 clean.display()
             ))
         } else {
-            let res = SHOpenFolderAndSelectItems(pidl, None, 0)
-                .map_err(|e| anyhow::anyhow!("SHOpenFolderAndSelectItems a échoué : {e}"));
-            ILFree(Some(pidl));
-            res
+            SHOpenFolderAndSelectItems(pidl_guard.0, None, 0)
+                .map_err(|e| anyhow::anyhow!("SHOpenFolderAndSelectItems a échoué : {e}"))
         };
 
         if should_uninit {
@@ -230,5 +245,8 @@ mod tests {
         assert!(validate_new_filename("nul.txt").is_err());
         assert!(validate_new_filename("bad:name").is_err());
         assert!(validate_new_filename("trailing.").is_err());
+        // Unicode Bidi override spoofing (e.g. RLO U+202E) must be rejected.
+        assert!(validate_new_filename("facture_\u{202E}gpj.exe").is_err());
+        assert!(validate_new_filename("del\x7Fname.txt").is_err());
     }
 }

@@ -4,6 +4,7 @@ mod app;
 mod icon;
 mod pipe_client;
 mod shell;
+mod workers;
 
 use app::HyperExplorerApp;
 use eframe::egui;

@@ -28,6 +28,9 @@ pub struct FileEntry {
     pub file_ref: u64,
 }
 
+// Lock in zero-padding 40-byte layout so millions of entries stay compact in RAM.
+const _: () = assert!(std::mem::size_of::<FileEntry>() == 40);
+
 impl FileEntry {
     #[inline]
     pub fn is_dir(&self) -> bool {
@@ -298,9 +301,47 @@ impl ArenaIndex {
         }
     }
 
+    /// Applies a batch of deltas in two passes so child entries arriving before their
+    /// parent directory in the same USN batch still resolve their `parent_idx` accurately.
     pub fn apply_deltas(&mut self, deltas: &[IndexDelta]) {
         for delta in deltas {
             self.apply_delta(delta);
+        }
+        // Second pass: re-link any upserted entry whose parent appeared later in the same batch.
+        for delta in deltas {
+            if let IndexDelta::Upsert {
+                volume,
+                file_ref,
+                parent_ref,
+                ..
+            } = delta
+            {
+                let Some(vol_idx) = self
+                    .volumes
+                    .iter()
+                    .position(|v| v == volume)
+                    .map(|p| p as u16)
+                else {
+                    continue;
+                };
+                if let (Some(&idx), Some(&parent_idx)) = (
+                    self.ref_to_idx.get(&(vol_idx, *file_ref)),
+                    self.ref_to_idx.get(&(vol_idx, *parent_ref)),
+                ) {
+                    if parent_idx != idx
+                        && self
+                            .records
+                            .get(parent_idx as usize)
+                            .is_some_and(|r| !r.is_tombstone())
+                    {
+                        if let Some(rec) = self.records.get_mut(idx as usize) {
+                            if rec.parent_idx == u32::MAX {
+                                rec.parent_idx = parent_idx;
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -369,6 +410,10 @@ impl ArenaIndex {
             }
             new_ref_to_idx.insert((rec.volume_idx, rec.file_ref), new_i as u32);
         }
+
+        new_records.shrink_to_fit();
+        new_arena.shrink_to_fit();
+        new_ref_to_idx.shrink_to_fit();
 
         self.live_count = new_records.len();
         self.records = new_records;
@@ -752,5 +797,36 @@ mod tests {
         assert!(ArenaIndex::load_snapshot(&path).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_apply_deltas_resolves_child_before_parent() {
+        let mut idx = ArenaIndex::new();
+        let deltas = vec![
+            IndexDelta::Upsert {
+                volume: "C:\\".to_string(),
+                file_ref: 200,
+                parent_ref: 100,
+                name: "child.txt".to_string(),
+                flags: 0,
+                size: 64,
+                modified: 1_700_000_000,
+            },
+            IndexDelta::Upsert {
+                volume: "C:\\".to_string(),
+                file_ref: 100,
+                parent_ref: 5,
+                name: "ParentDir".to_string(),
+                flags: FLAG_IS_DIR,
+                size: 0,
+                modified: 1_700_000_000,
+            },
+        ];
+
+        idx.apply_deltas(&deltas);
+        let vol = idx.add_volume("C:\\");
+        let child_idx = *idx.ref_to_idx.get(&(vol, 200)).unwrap();
+        assert_eq!(idx.full_path_of(child_idx), r"C:\ParentDir\child.txt");
+        assert!(idx.validate().is_ok());
     }
 }

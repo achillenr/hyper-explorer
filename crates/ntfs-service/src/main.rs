@@ -5,15 +5,16 @@ use indexer_core::ntfs::{
     enumerate_ntfs_drives, poll_usn_journal, scan_volume_mft, UsnEvent, UsnPollOutcome,
 };
 use indexer_core::ArenaIndex;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStrExt;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tracing::{error, info, warn};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    CloseHandle, LocalFree, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL,
+    CloseHandle, LocalFree, BOOL, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL,
     INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Security::Authorization::{
@@ -24,6 +25,7 @@ use windows::Win32::Storage::FileSystem::{
     FlushFileBuffers, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
     PIPE_ACCESS_OUTBOUND,
 };
+use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
@@ -42,12 +44,70 @@ const SERVICE_NAME: &str = "HyperExplorerNTFS";
 /// or unprivileged processes cannot write or tamper with the pipe.
 const PIPE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;AU)";
 const CLIENT_QUEUE_CAPACITY: usize = 256;
+/// Upper bound on concurrent IPC clients to prevent local thread/memory exhaustion DoS.
+const MAX_CONCURRENT_CLIENTS: usize = 16;
+/// Maximum time allowed for a client to drain a single framed write before disconnection.
+const PIPE_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+
+static CONSOLE_RUNNING: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 
 define_windows_service!(ffi_service_main, service_main);
 
-struct SendHandle(HANDLE);
-// SAFETY: Windows pipe HANDLEs are kernel objects safe to transfer across threads once owned exclusively.
-unsafe impl Send for SendHandle {}
+/// RAII wrapper for kernel HANDLEs (events, pipes) guaranteeing `CloseHandle` on drop.
+struct OwnedHandle(HANDLE);
+
+impl OwnedHandle {
+    #[inline]
+    fn raw(&self) -> HANDLE {
+        self.0
+    }
+}
+
+// SAFETY: Windows kernel HANDLEs are safe to transfer across threads once exclusively owned.
+unsafe impl Send for OwnedHandle {}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// RAII guard for a connected Named Pipe that disconnects before closing its handle.
+struct ConnectedPipe(OwnedHandle);
+
+impl ConnectedPipe {
+    #[inline]
+    fn raw(&self) -> HANDLE {
+        self.0.raw()
+    }
+}
+
+impl Drop for ConnectedPipe {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DisconnectNamedPipe(self.0.raw());
+        }
+    }
+}
+
+struct ActiveClientGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveClientGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> BOOL {
+    if let Some(flag) = CONSOLE_RUNNING.get() {
+        flag.store(false, Ordering::Release);
+    }
+    BOOL(1)
+}
 
 struct PipeSecurity {
     sd: PSECURITY_DESCRIPTOR,
@@ -114,8 +174,12 @@ fn main() -> Result<()> {
 
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--console") {
-        info!("Starting HyperExplorer NTFS Service in console mode...");
+        info!("Starting HyperExplorer NTFS Service in console mode (press Ctrl+C to stop)...");
         let running = Arc::new(AtomicBool::new(true));
+        let _ = CONSOLE_RUNNING.set(running.clone());
+        unsafe {
+            let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), true);
+        }
         run_service_loop(running)?;
         return Ok(());
     }
@@ -131,7 +195,7 @@ fn service_main(_arguments: Vec<OsString>) {
     let status_handle =
         service_control_handler::register(SERVICE_NAME, move |control_event| match control_event {
             ServiceControl::Stop | ServiceControl::Shutdown => {
-                running_ctrl.store(false, Ordering::SeqCst);
+                running_ctrl.store(false, Ordering::Release);
                 ServiceControlHandlerResult::NoError
             }
             ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
@@ -182,6 +246,7 @@ fn run_service_loop(running: Arc<AtomicBool>) -> Result<()> {
 
     let shared_index = Arc::new(RwLock::new(index));
     let clients: ClientList = Arc::new(Mutex::new(Vec::new()));
+    let active_clients = Arc::new(AtomicUsize::new(0));
 
     // Background USN Journal watcher thread
     let watcher_index = shared_index.clone();
@@ -197,19 +262,26 @@ fn run_service_loop(running: Arc<AtomicBool>) -> Result<()> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    let connect_event = unsafe { CreateEventW(None, true, false, None) }
-        .context("Failed to create connect event")?;
+    let connect_event = OwnedHandle(
+        unsafe { CreateEventW(None, true, false, None) }
+            .context("Failed to create connect event")?,
+    );
 
     let mut is_first_instance = true;
     let mut next_client_id: u64 = 1;
-    while running.load(Ordering::Relaxed) {
+    while running.load(Ordering::Acquire) {
+        if active_clients.load(Ordering::Acquire) >= MAX_CONCURRENT_CLIENTS {
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
+        }
+
         let mut open_mode = PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED;
         if is_first_instance {
             // Prevents pipe squatting / MitM by refusing to attach to a pre-existing rogue pipe.
             open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
         }
         let sa = pipe_security.as_attributes();
-        let pipe = unsafe {
+        let raw_pipe = unsafe {
             CreateNamedPipeW(
                 PCWSTR(wide_pipe.as_ptr()),
                 open_mode,
@@ -222,7 +294,7 @@ fn run_service_loop(running: Arc<AtomicBool>) -> Result<()> {
             )
         };
 
-        if pipe == INVALID_HANDLE_VALUE {
+        if raw_pipe == INVALID_HANDLE_VALUE {
             if is_first_instance {
                 error!(
                     "Failed to create first instance of {PIPE_NAME} (possible pipe squatting or duplicate service)"
@@ -232,19 +304,31 @@ fn run_service_loop(running: Arc<AtomicBool>) -> Result<()> {
             continue;
         }
         is_first_instance = false;
+        let pipe = OwnedHandle(raw_pipe);
 
-        match wait_for_pipe_client(pipe, connect_event, &running) {
+        match wait_for_pipe_client(pipe.raw(), connect_event.raw(), &running) {
             Ok(true) => {
+                let prev = active_clients.fetch_add(1, Ordering::AcqRel);
+                if prev >= MAX_CONCURRENT_CLIENTS {
+                    active_clients.fetch_sub(1, Ordering::AcqRel);
+                    warn!(
+                        "Max concurrent IPC clients ({MAX_CONCURRENT_CLIENTS}) reached; rejecting connection"
+                    );
+                    let _connected = ConnectedPipe(pipe);
+                    continue;
+                }
                 let client_id = next_client_id;
                 next_client_id = next_client_id.wrapping_add(1);
-                let send_pipe = SendHandle(pipe);
+                let connected = ConnectedPipe(pipe);
+                let slot_guard = ActiveClientGuard(active_clients.clone());
                 let client_index = shared_index.clone();
                 let client_list = clients.clone();
                 let client_running = running.clone();
                 std::thread::spawn(move || {
+                    let _slot = slot_guard;
                     handle_client(
                         client_id,
-                        send_pipe,
+                        connected,
                         client_index,
                         client_list,
                         client_running,
@@ -252,24 +336,15 @@ fn run_service_loop(running: Arc<AtomicBool>) -> Result<()> {
                 });
             }
             Ok(false) => {
-                unsafe {
-                    let _ = CloseHandle(pipe);
-                }
                 break;
             }
             Err(e) => {
                 warn!("ConnectNamedPipe error: {e:?}");
-                unsafe {
-                    let _ = CloseHandle(pipe);
-                }
                 std::thread::sleep(Duration::from_millis(200));
             }
         }
     }
 
-    unsafe {
-        let _ = CloseHandle(connect_event);
-    }
     let _ = watcher_handle.join();
     Ok(())
 }
@@ -279,9 +354,11 @@ fn run_usn_watcher(
     clients: ClientList,
     running: Arc<AtomicBool>,
 ) {
-    while running.load(Ordering::Relaxed) {
+    let mut error_backoff: HashMap<String, Instant> = HashMap::new();
+
+    while running.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(250));
-        if !running.load(Ordering::Relaxed) {
+        if !running.load(Ordering::Acquire) {
             break;
         }
 
@@ -293,13 +370,20 @@ fn run_usn_watcher(
         let mut cursors_changed = false;
         let mut invalidated_drives: Vec<String> = Vec::new();
         let mut deltas: Vec<IndexDelta> = Vec::new();
+        let now = Instant::now();
 
         for (drive, next_usn, journal_id) in &mut cursors {
+            if let Some(&retry_after) = error_backoff.get(drive) {
+                if now < retry_after {
+                    continue;
+                }
+            }
             match poll_usn_journal(drive, *journal_id, *next_usn) {
                 Ok(UsnPollOutcome::Events {
                     next_usn: updated_usn,
                     events,
                 }) => {
+                    error_backoff.remove(drive);
                     if updated_usn != *next_usn {
                         *next_usn = updated_usn;
                         cursors_changed = true;
@@ -333,11 +417,13 @@ fn run_usn_watcher(
                     }
                 }
                 Ok(UsnPollOutcome::JournalInvalidated) => {
+                    error_backoff.remove(drive);
                     warn!("USN journal invalidated on {drive}; scheduling full volume rescan");
                     invalidated_drives.push(drive.clone());
                 }
                 Err(e) => {
-                    warn!("USN poll error on {drive}: {e:?}");
+                    warn!("USN poll error on {drive} (backing off 5s): {e:?}");
+                    error_backoff.insert(drive.clone(), now + Duration::from_secs(5));
                 }
             }
         }
@@ -367,16 +453,14 @@ fn run_usn_watcher(
 
         if cursors_changed || !deltas.is_empty() {
             let mut guard = shared_index.write().unwrap_or_else(|e| e.into_inner());
-            // Always persist advanced USN cursors even when `deltas` is empty so we never
-            // re-read the same journal records endlessly.
             if cursors_changed {
                 guard.usn_cursors = cursors;
             }
 
             if !deltas.is_empty() {
-                // Apply deltas first so parent paths can be resolved, then enrich real file sizes.
+                // Two-pass batch apply resolves child entries arriving before their parent dir.
+                guard.apply_deltas(&deltas);
                 for d in &mut deltas {
-                    guard.apply_delta(d);
                     if let IndexDelta::Upsert {
                         volume,
                         file_ref,
@@ -420,7 +504,6 @@ fn run_usn_watcher(
 
                 drop(guard);
 
-                // Only serialize & broadcast when at least one client is actually listening.
                 if has_connected_clients(&clients) {
                     if let Ok(frame) = encode_frame(&ServiceMessageRef::DeltaBatch(&deltas)) {
                         broadcast_frame(&clients, Arc::new(frame));
@@ -452,7 +535,7 @@ fn wait_for_pipe_client(pipe: HANDLE, event: HANDLE, running: &AtomicBool) -> Re
     }
 
     loop {
-        if !running.load(Ordering::Relaxed) {
+        if !running.load(Ordering::Acquire) {
             unsafe {
                 let _ = CancelIoEx(pipe, Some(&overlapped));
             }
@@ -474,19 +557,15 @@ fn wait_for_pipe_client(pipe: HANDLE, event: HANDLE, running: &AtomicBool) -> Re
 
 fn handle_client(
     client_id: u64,
-    pipe: SendHandle,
+    pipe: ConnectedPipe,
     shared_index: Arc<RwLock<ArenaIndex>>,
     clients: ClientList,
     running: Arc<AtomicBool>,
 ) {
-    let pipe = pipe.0;
-    let Ok(write_event) = (unsafe { CreateEventW(None, true, false, None) }) else {
-        unsafe {
-            let _ = DisconnectNamedPipe(pipe);
-            let _ = CloseHandle(pipe);
-        }
+    let Ok(raw_event) = (unsafe { CreateEventW(None, true, false, None) }) else {
         return;
     };
+    let write_event = OwnedHandle(raw_event);
 
     // Register client channel BEFORE taking the snapshot so no deltas occurring during
     // serialization are lost, and no pre-snapshot historical backlog ever builds up.
@@ -505,18 +584,26 @@ fn handle_client(
     let heartbeat_frame = encode_frame(&ServiceMessageRef::Heartbeat).ok();
 
     if let Ok(frame) = snapshot_frame {
-        if write_all_overlapped(pipe, write_event, &frame, &running).is_ok() {
-            while running.load(Ordering::Relaxed) {
+        if write_all_overlapped(pipe.raw(), write_event.raw(), &frame, &running).is_ok() {
+            while running.load(Ordering::Acquire) {
                 match rx.recv_timeout(Duration::from_secs(2)) {
                     Ok(batch_frame) => {
-                        if write_all_overlapped(pipe, write_event, &batch_frame, &running).is_err()
+                        if write_all_overlapped(
+                            pipe.raw(),
+                            write_event.raw(),
+                            &batch_frame,
+                            &running,
+                        )
+                        .is_err()
                         {
                             break;
                         }
                     }
                     Err(RecvTimeoutError::Timeout) => {
                         if let Some(ref hb) = heartbeat_frame {
-                            if write_all_overlapped(pipe, write_event, hb, &running).is_err() {
+                            if write_all_overlapped(pipe.raw(), write_event.raw(), hb, &running)
+                                .is_err()
+                            {
                                 break;
                             }
                         }
@@ -531,11 +618,6 @@ fn handle_client(
         let mut list = clients.lock().unwrap_or_else(|e| e.into_inner());
         list.retain(|(id, _)| *id != client_id);
     }
-    unsafe {
-        let _ = DisconnectNamedPipe(pipe);
-        let _ = CloseHandle(write_event);
-        let _ = CloseHandle(pipe);
-    }
 }
 
 fn write_all_overlapped(
@@ -544,6 +626,7 @@ fn write_all_overlapped(
     mut data: &[u8],
     running: &AtomicBool,
 ) -> Result<()> {
+    let deadline = Instant::now() + PIPE_WRITE_TIMEOUT;
     while !data.is_empty() {
         unsafe { ResetEvent(event) }?;
         let mut overlapped = OVERLAPPED {
@@ -563,11 +646,17 @@ fn write_all_overlapped(
         match res {
             Ok(()) => {}
             Err(err) if err.code() == ERROR_IO_PENDING.to_hresult() => loop {
-                if !running.load(Ordering::Relaxed) {
+                if !running.load(Ordering::Acquire) {
                     unsafe {
                         let _ = CancelIoEx(handle, Some(&overlapped));
                     }
                     anyhow::bail!("Service stopping during pipe write");
+                }
+                if Instant::now() >= deadline {
+                    unsafe {
+                        let _ = CancelIoEx(handle, Some(&overlapped));
+                    }
+                    anyhow::bail!("IPC client write timed out (stalled client)");
                 }
                 let wait = unsafe { WaitForSingleObject(event, 250) };
                 if wait == WAIT_OBJECT_0 {
