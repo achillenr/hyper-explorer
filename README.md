@@ -1,5 +1,8 @@
 # HyperExplorer
 
+[![CI](https://github.com/achillenr/hyper-explorer/actions/workflows/ci.yml/badge.svg)](https://github.com/achillenr/hyper-explorer/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 Explorateur de fichiers Windows natif écrit en Rust (`egui` / `eframe`), conçu pour indexer un disque complet et rechercher des fichiers en quelques millisecondes.
 
 ## Fonctionnalités
