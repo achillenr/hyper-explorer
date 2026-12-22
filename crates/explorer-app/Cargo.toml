@@ -1,0 +1,20 @@
+[package]
+name = "explorer-app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bincode.workspace = true
+serde.workspace = true
+crossbeam-channel.workspace = true
+eframe.workspace = true
+egui_extras.workspace = true
+image.workspace = true
+directories.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+windows.workspace = true
+indexer-core = { path = "../indexer-core" }
+content-search = { path = "../content-search" }
