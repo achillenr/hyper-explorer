@@ -101,13 +101,20 @@ pub fn start_index_sync(
     shared_index: Arc<RwLock<ArenaIndex>>,
     status: Arc<RwLock<IndexStatus>>,
     index_version: Arc<AtomicU64>,
+    meta_version: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
     ctx: eframe::egui::Context,
 ) {
     std::thread::spawn(move || {
         // 1. Try connecting immediately to the privileged NTFS service Named Pipe
-        if try_pipe_session(&shared_index, &status, &index_version, &shutdown, &ctx)
-            && shutdown.load(Ordering::Acquire)
+        if try_pipe_session(
+            &shared_index,
+            &status,
+            &index_version,
+            &meta_version,
+            &shutdown,
+            &ctx,
+        ) && shutdown.load(Ordering::Acquire)
         {
             return;
         }
@@ -162,7 +169,14 @@ pub fn start_index_sync(
                 waited += SLEEP_SLICE;
             }
 
-            if try_pipe_session(&shared_index, &status, &index_version, &shutdown, &ctx) {
+            if try_pipe_session(
+                &shared_index,
+                &status,
+                &index_version,
+                &meta_version,
+                &shutdown,
+                &ctx,
+            ) {
                 let count = shared_index
                     .read()
                     .unwrap_or_else(|e| e.into_inner())
@@ -178,6 +192,7 @@ fn try_pipe_session(
     shared_index: &Arc<RwLock<ArenaIndex>>,
     status: &Arc<RwLock<IndexStatus>>,
     index_version: &Arc<AtomicU64>,
+    meta_version: &Arc<AtomicU64>,
     shutdown: &Arc<AtomicBool>,
     ctx: &eframe::egui::Context,
 ) -> bool {
@@ -216,8 +231,9 @@ fn try_pipe_session(
                     let mut guard = shared_index.write().unwrap_or_else(|e| e.into_inner());
                     guard.apply_meta_batch(&updates);
                     drop(guard);
-                    index_version.fetch_add(1, Ordering::Release);
-                    ctx.request_repaint();
+                    // Bump `meta_version` instead of `index_version` so streaming size enrichment
+                    // does not cancel active filename searches or trigger directory reloads every 20ms.
+                    meta_version.fetch_add(1, Ordering::Release);
                 }
             }
             Ok(ServiceMessage::Heartbeat) => {}

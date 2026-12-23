@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 const CONTENT_DEBOUNCE: Duration = Duration::from_millis(150);
 const AUTO_REFRESH_THROTTLE: Duration = Duration::from_millis(1500);
+const MAX_HISTORY_LEN: usize = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchMode {
@@ -81,6 +82,9 @@ impl TabState {
         if !dir.is_dir() {
             self.last_error = Some(format!("Dossier introuvable : {}", dir.display()));
             return false;
+        }
+        if self.history_back.len() >= MAX_HISTORY_LEN {
+            self.history_back.remove(0);
         }
         self.history_back.push(self.current_dir.clone());
         self.history_forward.clear();
@@ -152,6 +156,9 @@ pub struct HyperExplorerApp {
     index_status: Arc<RwLock<IndexStatus>>,
     index_version: Arc<AtomicU64>,
     seen_index_version: u64,
+    meta_version: Arc<AtomicU64>,
+    seen_meta_version: u64,
+    last_meta_research: Instant,
     last_auto_refresh: Instant,
     shutdown: Arc<AtomicBool>,
 
@@ -209,12 +216,14 @@ impl HyperExplorerApp {
         let shared_index = Arc::new(RwLock::new(ArenaIndex::new()));
         let index_status = Arc::new(RwLock::new(IndexStatus::Loading));
         let index_version = Arc::new(AtomicU64::new(0));
+        let meta_version = Arc::new(AtomicU64::new(0));
         let shutdown = Arc::new(AtomicBool::new(false));
 
         start_index_sync(
             shared_index.clone(),
             index_status.clone(),
             index_version.clone(),
+            meta_version.clone(),
             shutdown.clone(),
             cc.egui_ctx.clone(),
         );
@@ -236,6 +245,9 @@ impl HyperExplorerApp {
             index_status,
             index_version,
             seen_index_version: 0,
+            meta_version,
+            seen_meta_version: 0,
+            last_meta_research: Instant::now(),
             last_auto_refresh: Instant::now(),
             shutdown,
             name_search_worker,
@@ -394,6 +406,21 @@ impl HyperExplorerApp {
             {
                 self.last_auto_refresh = Instant::now();
                 self.request_active_tab_reload();
+            }
+        }
+
+        // 2b. Re-run active `size:`/`dm:` filename queries (throttled) when MFT metadata batches arrive
+        let cur_meta = self.meta_version.load(Ordering::Acquire);
+        if cur_meta != self.seen_meta_version
+            && self.last_meta_research.elapsed() >= AUTO_REFRESH_THROTTLE
+        {
+            self.seen_meta_version = cur_meta;
+            let q_lower = self.search_query.to_ascii_lowercase();
+            if self.search_mode == SearchMode::Filename
+                && (q_lower.contains("size:") || q_lower.contains("dm:"))
+            {
+                self.last_meta_research = Instant::now();
+                self.trigger_search(ctx);
             }
         }
 
@@ -982,6 +1009,11 @@ impl eframe::App for HyperExplorerApp {
                     let label = format!("📁 {}", self.tabs[i].title);
                     if ui.selectable_label(selected, label).clicked() {
                         self.active_tab = i;
+                        sort_rows(
+                            &mut self.tabs[self.active_tab].dir_entries,
+                            self.sort_col,
+                            self.sort_asc,
+                        );
                     }
                     if self.tabs.len() > 1 && ui.small_button("×").clicked() {
                         close_idx = Some(i);

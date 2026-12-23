@@ -336,6 +336,12 @@ fn scan_volume_mft_inner(handle: HANDLE, drive: &str, index: &mut ArenaIndex) ->
             pending_parents.push((idx, parent_ref));
         });
 
+        // Guard against buggy drivers that fail to advance StartFileReferenceNumber.
+        if enum_data.StartFileReferenceNumber != 0
+            && next_start_ref <= enum_data.StartFileReferenceNumber
+        {
+            break;
+        }
         enum_data.StartFileReferenceNumber = next_start_ref;
     }
 

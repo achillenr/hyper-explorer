@@ -160,17 +160,14 @@ impl ArenaIndex {
         &name[..end]
     }
 
-    /// Appends a name into `names_arena`, triggering compaction first if needed to prevent
-    /// `u32` offset overflow.
+    /// Appends a name into `names_arena` without ever triggering compaction (which would
+    /// invalidate caller-held record indices such as `existing_idx` or `parent_idx`).
     fn push_name(&mut self, clipped: &str) -> (u32, u16) {
         let needed = clipped.len();
         if self.names_arena.len().saturating_add(needed) > u32::MAX as usize {
-            self.compact();
-        }
-        let offset = u32::try_from(self.names_arena.len()).unwrap_or(u32::MAX);
-        if offset == u32::MAX || self.names_arena.len().saturating_add(needed) > u32::MAX as usize {
             return (0, 0);
         }
+        let offset = self.names_arena.len() as u32;
         self.names_arena.extend_from_slice(clipped.as_bytes());
         (offset, needed as u16)
     }
@@ -412,7 +409,9 @@ impl ArenaIndex {
                     size: *size,
                     modified: *modified,
                 };
-                if *is_hard_link && (*flags & FLAG_IS_DIR) == 0 {
+                if (*flags & FLAG_IS_DIR) == 0 {
+                    // 1. If an exact link `(parent_idx, name)` already exists (primary or hard link),
+                    //    update it in place so editing a 2nd hard link never overwrites the primary link.
                     if let Some(existing_idx) =
                         self.find_matching_link(vol_idx, *file_ref, parent_idx, name)
                     {
@@ -421,14 +420,15 @@ impl ArenaIndex {
                             entry.flags &= !FLAG_TOMBSTONE;
                             self.live_count += 1;
                         }
-                        if *size > 0 {
-                            entry.size = *size;
+                        entry.flags = *flags & !FLAG_TOMBSTONE;
+                        if *size > 0 || *modified > 0 {
+                            let new_sz = if *size > 0 { *size } else { entry.size };
+                            self.update_meta_by_ref(vol_idx, *file_ref, new_sz, *modified);
                         }
-                        if *modified > 0 {
-                            entry.modified = *modified;
-                        }
-                    } else {
+                    } else if *is_hard_link || self.hard_links.contains_key(&(vol_idx, *file_ref)) {
                         self.insert_new_link(input);
+                    } else {
+                        self.insert_entry(input);
                     }
                 } else {
                     self.insert_entry(input);
@@ -1073,5 +1073,65 @@ mod tests {
         assert!(idx.remove_by_ref(vol, 42));
         assert_eq!(idx.live_count, 2);
         assert!(idx.validate().is_ok());
+    }
+
+    #[test]
+    fn test_usn_update_on_second_hard_link_preserves_primary() {
+        let mut idx = ArenaIndex::new();
+        let vol = idx.add_volume("C:\\");
+        let dir_a = idx.insert_entry(EntryInput {
+            volume_idx: vol,
+            file_ref: 10,
+            parent_idx: u32::MAX,
+            name: "DirA",
+            flags: FLAG_IS_DIR,
+            size: 0,
+            modified: 100,
+        });
+        let dir_b = idx.insert_entry(EntryInput {
+            volume_idx: vol,
+            file_ref: 11,
+            parent_idx: u32::MAX,
+            name: "DirB",
+            flags: FLAG_IS_DIR,
+            size: 0,
+            modified: 100,
+        });
+        let p1 = idx.insert_new_link(EntryInput {
+            volume_idx: vol,
+            file_ref: 77,
+            parent_idx: dir_a,
+            name: "shared.dll",
+            flags: 0,
+            size: 100,
+            modified: 1000,
+        });
+        let p2 = idx.insert_new_link(EntryInput {
+            volume_idx: vol,
+            file_ref: 77,
+            parent_idx: dir_b,
+            name: "shared.dll",
+            flags: 0,
+            size: 100,
+            modified: 1000,
+        });
+
+        // A normal data modification delta on the 2nd hard link (`is_hard_link: false`)
+        // must update size/mtime on BOTH links without overwriting DirA's path!
+        idx.apply_delta(&IndexDelta::Upsert {
+            volume: "C:\\".to_string(),
+            file_ref: 77,
+            parent_ref: 11,
+            name: "shared.dll".to_string(),
+            flags: 0,
+            size: 4096,
+            modified: 2000,
+            is_hard_link: false,
+        });
+
+        assert_eq!(idx.full_path_of(p1), r"C:\DirA\shared.dll");
+        assert_eq!(idx.full_path_of(p2), r"C:\DirB\shared.dll");
+        assert_eq!(idx.records[p1 as usize].size, 4096);
+        assert_eq!(idx.records[p2 as usize].size, 4096);
     }
 }

@@ -23,6 +23,7 @@ pub struct ParsedQuery {
     pub modified_after: Option<i64>,
     pub only_dirs: bool,
     pub only_files: bool,
+    pub impossible: bool,
     pub regexes: Vec<Regex>,
 }
 
@@ -53,13 +54,20 @@ impl ParsedQuery {
                     }
                 } else if let Some(gt) = sz.strip_prefix('>') {
                     if let Some(v) = parse_size(gt) {
-                        let bound = v.saturating_add(1);
-                        q.min_size = Some(q.min_size.map_or(bound, |cur| cur.max(bound)));
+                        if let Some(bound) = v.checked_add(1) {
+                            q.min_size = Some(q.min_size.map_or(bound, |cur| cur.max(bound)));
+                        } else {
+                            q.impossible = true;
+                        }
                     }
                 } else if let Some(lt) = sz.strip_prefix('<') {
                     if let Some(v) = parse_size(lt) {
-                        let bound = v.saturating_sub(1);
-                        q.max_size = Some(q.max_size.map_or(bound, |cur| cur.min(bound)));
+                        if let Some(bound) = v.checked_sub(1) {
+                            q.max_size = Some(q.max_size.map_or(bound, |cur| cur.min(bound)));
+                        } else {
+                            // `size:<0` can never match any file size (u64 >= 0).
+                            q.impossible = true;
+                        }
                     }
                 } else if let Some(v) = parse_size(sz) {
                     q.min_size = Some(q.min_size.map_or(v, |cur| cur.max(v)));
@@ -70,7 +78,8 @@ impl ParsedQuery {
                 }
             } else if let Some(path_sub) = strip_prefix_ignore_ascii_case(&token, "path:") {
                 if !path_sub.is_empty() {
-                    q.path_filters.push(path_sub.to_ascii_lowercase());
+                    // Use full Unicode lowercase so non-ASCII folders like "Téléchargements" match.
+                    q.path_filters.push(path_sub.to_lowercase());
                 }
             } else if token.eq_ignore_ascii_case("type:dir")
                 || token.eq_ignore_ascii_case("type:folder")
@@ -106,7 +115,7 @@ impl ParsedQuery {
     }
 
     pub fn is_contradictory(&self) -> bool {
-        if self.only_dirs && self.only_files {
+        if self.impossible || (self.only_dirs && self.only_files) {
             return true;
         }
         if let (Some(min_sz), Some(max_sz)) = (self.min_size, self.max_size) {
@@ -539,5 +548,32 @@ mod tests {
         // Multiple extensions with comma separator
         let multi = search_index(&idx, "ext:rs,toml", 50, &cancel);
         assert_eq!(multi.len(), 2);
+
+        // `size:<0` must match nothing (not 0-byte directories/files)
+        assert!(search_index(&idx, "size:<0", 50, &cancel).is_empty());
+
+        // Non-ASCII case-insensitive path filter (e.g. Téléchargements)
+        let mut fr_idx = ArenaIndex::new();
+        let vol = fr_idx.add_volume("C:\\");
+        let dl = fr_idx.insert_entry(EntryInput {
+            volume_idx: vol,
+            file_ref: 1,
+            parent_idx: u32::MAX,
+            name: "Téléchargements",
+            flags: FLAG_IS_DIR,
+            size: 0,
+            modified: 1_700_000_000,
+        });
+        fr_idx.insert_entry(EntryInput {
+            volume_idx: vol,
+            file_ref: 2,
+            parent_idx: dl,
+            name: "facture.pdf",
+            flags: 0,
+            size: 1024,
+            modified: 1_700_000_000,
+        });
+        let fr_res = search_index(&fr_idx, "path:TÉLÉCHARGEMENTS ext:pdf", 50, &cancel);
+        assert_eq!(fr_res.len(), 1);
     }
 }

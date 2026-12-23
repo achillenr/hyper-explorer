@@ -306,7 +306,15 @@ pub fn load_dir_blocking(
     for entry in read_dir.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
-        let (is_dir, size, modified) = match entry.metadata() {
+        // Check `file_type()` first so symlinks/junctions pointing to offline network shares
+        // use `symlink_metadata()` instead of blocking on remote target resolution.
+        let ft = entry.file_type().ok();
+        let meta_res = if ft.as_ref().is_some_and(|t| t.is_symlink()) {
+            std::fs::symlink_metadata(&path)
+        } else {
+            entry.metadata()
+        };
+        let (is_dir, size, modified) = match meta_res {
             Ok(m) => {
                 let is_d = m.is_dir();
                 let sz = if is_d { 0 } else { m.len() };
@@ -319,7 +327,7 @@ pub fn load_dir_blocking(
                 (is_d, sz, mtime)
             }
             Err(_) => {
-                let is_d = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+                let is_d = ft.map(|t| t.is_dir()).unwrap_or(false);
                 (is_d, 0, 0)
             }
         };
@@ -372,14 +380,17 @@ pub fn decode_text_preview(bytes: &[u8], truncated: bool) -> Option<String> {
         return None;
     }
 
-    match std::str::from_utf8(bytes) {
+    // Strip UTF-8 BOM (common in Windows Notepad/PowerShell files) for clean preview display.
+    let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+
+    match std::str::from_utf8(body) {
         Ok(s) => Some(s.to_string()),
         Err(err) => {
             let valid_up_to = err.valid_up_to();
-            if truncated && bytes.len().saturating_sub(valid_up_to) <= 3 {
-                Some(String::from_utf8_lossy(&bytes[..valid_up_to]).into_owned())
+            if truncated && body.len().saturating_sub(valid_up_to) <= 3 {
+                Some(String::from_utf8_lossy(&body[..valid_up_to]).into_owned())
             } else {
-                Some(String::from_utf8_lossy(bytes).into_owned())
+                Some(String::from_utf8_lossy(body).into_owned())
             }
         }
     }

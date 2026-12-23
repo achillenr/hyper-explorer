@@ -248,13 +248,20 @@ fn run_service_loop(running: Arc<AtomicBool>) -> Result<()> {
     let shared_index = Arc::new(RwLock::new(index));
     let clients: ClientList = Arc::new(Mutex::new(Vec::new()));
     let active_clients = Arc::new(AtomicUsize::new(0));
+    let enrich_reset = Arc::new(AtomicBool::new(false));
 
     // Background USN Journal watcher thread
     let watcher_index = shared_index.clone();
     let watcher_clients = clients.clone();
     let watcher_running = running.clone();
+    let watcher_enrich_reset = enrich_reset.clone();
     let watcher_handle = std::thread::spawn(move || {
-        run_usn_watcher(watcher_index, watcher_clients, watcher_running);
+        run_usn_watcher(
+            watcher_index,
+            watcher_clients,
+            watcher_running,
+            watcher_enrich_reset,
+        );
     });
 
     // Background progressive metadata enricher (populates MFT file sizes & exact mtimes
@@ -263,7 +270,12 @@ fn run_service_loop(running: Arc<AtomicBool>) -> Result<()> {
     let enricher_clients = clients.clone();
     let enricher_running = running.clone();
     let enricher_handle = std::thread::spawn(move || {
-        run_metadata_enricher(enricher_index, enricher_clients, enricher_running);
+        run_metadata_enricher(
+            enricher_index,
+            enricher_clients,
+            enricher_running,
+            enrich_reset,
+        );
     });
 
     // Hardened Named Pipe server loop (multi-client + OVERLAPPED clean shutdown)
@@ -367,21 +379,32 @@ fn run_metadata_enricher(
     shared_index: Arc<RwLock<ArenaIndex>>,
     clients: ClientList,
     running: Arc<AtomicBool>,
+    enrich_reset: Arc<AtomicBool>,
 ) {
     let mut cursor: usize = 0;
     let mut enriched_total: usize = 0;
     let mut seen_refs: HashSet<(u16, u64)> = HashSet::with_capacity(ENRICH_BATCH_SIZE);
 
-    loop {
-        if !running.load(Ordering::Acquire) {
-            return;
+    while running.load(Ordering::Acquire) {
+        if enrich_reset.swap(false, Ordering::AcqRel) {
+            cursor = 0;
+            enriched_total = 0;
         }
 
         let batch: Vec<(u16, u64, String)> = {
             let guard = shared_index.read().unwrap_or_else(|e| e.into_inner());
             let total = guard.records.len();
             if cursor >= total {
-                break;
+                drop(guard);
+                if enriched_total > 0 {
+                    info!(
+                        "Background MFT metadata enrichment pass complete ({enriched_total} files updated)"
+                    );
+                    enriched_total = 0;
+                }
+                // Idle cleanly until a volume rescan or compaction requests a fresh pass.
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
             }
             seen_refs.clear();
             let mut out = Vec::with_capacity(ENRICH_BATCH_SIZE);
@@ -448,14 +471,13 @@ fn run_metadata_enricher(
         // Stay gentle on disk I/O so interactive user workloads remain unaffected.
         std::thread::sleep(Duration::from_millis(10));
     }
-
-    info!("Background MFT metadata enrichment complete ({enriched_total} files updated)");
 }
 
 fn run_usn_watcher(
     shared_index: Arc<RwLock<ArenaIndex>>,
     clients: ClientList,
     running: Arc<AtomicBool>,
+    enrich_reset: Arc<AtomicBool>,
 ) {
     let mut error_backoff: HashMap<String, Instant> = HashMap::new();
 
@@ -547,6 +569,8 @@ fn run_usn_watcher(
             if guard.needs_compaction() {
                 guard.compact();
             }
+            // Trigger a fresh metadata enrichment pass for newly rescanned volume entries.
+            enrich_reset.store(true, Ordering::Release);
             if has_connected_clients(&clients) {
                 if let Ok(frame) = encode_frame(&ServiceMessageRef::FullSnapshot(&guard)) {
                     drop(guard);
@@ -604,6 +628,7 @@ fn run_usn_watcher(
                         guard.live_count
                     );
                     guard.compact();
+                    enrich_reset.store(true, Ordering::Release);
                 }
 
                 drop(guard);

@@ -23,6 +23,17 @@ fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     }
 }
 
+fn normalize_shell_path(path: &Path) -> PathBuf {
+    let clean = strip_verbatim_prefix(path);
+    let s = clean.to_string_lossy();
+    // SHFileOperationW rejects trailing backslashes on non-root directories (e.g. `C:\foo\`).
+    if s.len() > 3 && s.ends_with('\\') {
+        PathBuf::from(s.trim_end_matches('\\'))
+    } else {
+        clean
+    }
+}
+
 fn to_wide_null(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
 }
@@ -30,7 +41,7 @@ fn to_wide_null(s: &OsStr) -> Vec<u16> {
 fn to_double_null_list(paths: &[PathBuf]) -> Vec<u16> {
     let mut buf = Vec::new();
     for p in paths {
-        let clean = strip_verbatim_prefix(p);
+        let clean = normalize_shell_path(p);
         buf.extend(clean.as_os_str().encode_wide());
         buf.push(0);
     }
@@ -111,16 +122,22 @@ pub fn list_drives() -> Vec<String> {
 }
 
 pub fn open_item(path: &Path) -> Result<()> {
-    let clean = strip_verbatim_prefix(path);
+    let clean = normalize_shell_path(path);
     let verb = to_wide_null(OsStr::new("open"));
     let file = to_wide_null(clean.as_os_str());
+    // Pass the item's parent directory as working directory so portable apps/scripts
+    // resolve relative assets from their own folder rather than HyperExplorer's CWD.
+    let parent_wide = clean.parent().map(|p| to_wide_null(p.as_os_str()));
+    let lp_dir = parent_wide
+        .as_ref()
+        .map_or(PCWSTR::null(), |w| PCWSTR(w.as_ptr()));
     let rc = unsafe {
         ShellExecuteW(
             None,
             PCWSTR(verb.as_ptr()),
             PCWSTR(file.as_ptr()),
             PCWSTR::null(),
-            PCWSTR::null(),
+            lp_dir,
             SW_SHOWNORMAL,
         )
     };
@@ -200,7 +217,7 @@ pub fn copy_or_move_items(src: &[PathBuf], dest_dir: &Path, is_move: bool) -> Re
         return Ok(false);
     }
     let from = to_double_null_list(src);
-    let clean_dest = strip_verbatim_prefix(dest_dir);
+    let clean_dest = normalize_shell_path(dest_dir);
     let mut to = clean_dest.as_os_str().encode_wide().collect::<Vec<u16>>();
     to.push(0);
     to.push(0);
