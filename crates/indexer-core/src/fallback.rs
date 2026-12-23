@@ -1,17 +1,19 @@
-use crate::store::{ArenaIndex, FLAG_IS_DIR};
+use crate::store::{ArenaIndex, EntryInput, FLAG_IS_DIR, FLAG_IS_HIDDEN, FLAG_IS_SYSTEM};
 use jwalk::WalkDir;
 use rustc_hash::FxHashMap;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM};
 
 /// Multi-threaded fallback directory walker for non-NTFS drives or non-elevated launches.
 pub fn scan_directories_fallback(roots: &[PathBuf], cancel: &AtomicBool) -> ArenaIndex {
-    let mut index = ArenaIndex::new();
+    let mut index = ArenaIndex::with_capacity(64_000);
     let mut synthetic_ref: u64 = 1;
 
     for root in roots {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Acquire) {
             break;
         }
         let vol_str = root.to_string_lossy().to_string();
@@ -19,7 +21,7 @@ pub fn scan_directories_fallback(roots: &[PathBuf], cancel: &AtomicBool) -> Aren
         let mut path_to_idx: FxHashMap<PathBuf, u32> = FxHashMap::default();
 
         for entry in WalkDir::new(root).skip_hidden(false).follow_links(false) {
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.load(Ordering::Acquire) {
                 break;
             }
             let Ok(dir_entry) = entry else {
@@ -36,9 +38,16 @@ pub fn scan_directories_fallback(roots: &[PathBuf], cancel: &AtomicBool) -> Aren
                 .unwrap_or(u32::MAX);
 
             let is_dir = dir_entry.file_type().is_dir();
-            let flags = if is_dir { FLAG_IS_DIR } else { 0 };
+            let mut flags = if is_dir { FLAG_IS_DIR } else { 0 };
             let (size, modified) = match dir_entry.metadata() {
                 Ok(meta) => {
+                    let attrs = meta.file_attributes();
+                    if (attrs & FILE_ATTRIBUTE_HIDDEN.0) != 0 {
+                        flags |= FLAG_IS_HIDDEN;
+                    }
+                    if (attrs & FILE_ATTRIBUTE_SYSTEM.0) != 0 {
+                        flags |= FLAG_IS_SYSTEM;
+                    }
                     let sz = if is_dir { 0 } else { meta.len() };
                     let mtime = meta
                         .modified()
@@ -52,15 +61,15 @@ pub fn scan_directories_fallback(roots: &[PathBuf], cancel: &AtomicBool) -> Aren
             };
 
             let name = dir_entry.file_name().to_string_lossy();
-            let idx = index.insert_entry(
-                vol_idx,
-                synthetic_ref,
+            let idx = index.insert_entry(EntryInput {
+                volume_idx: vol_idx,
+                file_ref: synthetic_ref,
                 parent_idx,
-                &name,
+                name: &name,
                 flags,
                 size,
                 modified,
-            );
+            });
             synthetic_ref += 1;
 
             if is_dir {

@@ -23,7 +23,7 @@ pub fn generate_icon_rgba(size: usize) -> Vec<u8> {
             let dx = (fx - center).abs();
             let dy = (fy - center).abs();
 
-            // Rounded rectangle background (radius 14)
+            // Rounded rectangle background
             let half = s * 0.45;
             let r = s * 0.22;
             let qx = (dx - (half - r)).max(0.0);
@@ -48,8 +48,13 @@ pub fn generate_icon_rgba(size: usize) -> Vec<u8> {
                 // Stylized lightning/folder glyph in bright cyan-white
                 let nx = (fx - center) / s;
                 let ny = (fy - center) / s;
-                let in_bolt = (ny > -0.28 && ny < 0.04 && nx > (-0.06 - ny * 0.45) && nx < (0.10 - ny * 0.45))
-                    || (ny >= -0.04 && ny < 0.28 && nx > (-0.10 + (0.04 - ny) * 0.45) && nx < (0.06 + (0.04 - ny) * 0.45));
+                let in_bolt = (ny > -0.28
+                    && ny < 0.04
+                    && nx > (-0.06 - ny * 0.45)
+                    && nx < (0.10 - ny * 0.45))
+                    || ((-0.04..0.28).contains(&ny)
+                        && nx > (-0.10 + (0.04 - ny) * 0.45)
+                        && nx < (0.06 + (0.04 - ny) * 0.45));
 
                 if in_bolt {
                     rgba[idx] = 224;
@@ -112,7 +117,7 @@ pub fn write_ico_file(path: &std::path::Path) -> std::io::Result<()> {
             let idx = (y * size + x) * 4;
             out.push(rgba[idx + 2]); // B
             out.push(rgba[idx + 1]); // G
-            out.push(rgba[idx]);     // R
+            out.push(rgba[idx]); // R
             out.push(rgba[idx + 3]); // A
         }
     }
