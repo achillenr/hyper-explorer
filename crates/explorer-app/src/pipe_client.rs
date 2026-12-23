@@ -211,6 +211,15 @@ fn try_pipe_session(
                 index_version.fetch_add(1, Ordering::Release);
                 ctx.request_repaint();
             }
+            Ok(ServiceMessage::MetaBatch(updates)) => {
+                if !updates.is_empty() {
+                    let mut guard = shared_index.write().unwrap_or_else(|e| e.into_inner());
+                    guard.apply_meta_batch(&updates);
+                    drop(guard);
+                    index_version.fetch_add(1, Ordering::Release);
+                    ctx.request_repaint();
+                }
+            }
             Ok(ServiceMessage::Heartbeat) => {}
             Err(e) => {
                 warn!("NTFS service pipe disconnected: {e:?}");

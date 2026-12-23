@@ -117,7 +117,7 @@ impl NameSearchWorker {
                 if req.cancel.load(Ordering::Acquire) {
                     continue;
                 }
-                let rows: Vec<DisplayRow> = matches
+                let mut rows: Vec<DisplayRow> = matches
                     .into_iter()
                     .map(|m| {
                         let rec = &guard.records[m.idx as usize];
@@ -136,6 +136,33 @@ impl NameSearchWorker {
                         }
                     })
                     .collect();
+                drop(guard);
+
+                // Lazily enrich top visible search rows whose MFT size hasn't been populated yet
+                // (never hydrates OneDrive placeholders since `symlink_metadata` reads NTFS attrs).
+                for row in rows.iter_mut().take(200) {
+                    if req.cancel.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if !row.is_dir && row.size == 0 {
+                        if let Ok(meta) = std::fs::symlink_metadata(&row.path) {
+                            if meta.is_file() {
+                                row.size = meta.len();
+                                if row.modified == 0 {
+                                    row.modified = meta
+                                        .modified()
+                                        .ok()
+                                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                        .map(|d| d.as_secs() as i64)
+                                        .unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if req.cancel.load(Ordering::Acquire) {
+                    continue;
+                }
                 let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 if res_tx
                     .send(NameSearchResult {

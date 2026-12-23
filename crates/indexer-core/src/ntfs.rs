@@ -17,7 +17,8 @@ use windows::Win32::System::Ioctl::{
     FSCTL_ENUM_USN_DATA, FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_USN_JOURNAL, MFT_ENUM_DATA_V0,
     READ_USN_JOURNAL_DATA_V0, USN_JOURNAL_DATA_V0, USN_REASON_BASIC_INFO_CHANGE, USN_REASON_CLOSE,
     USN_REASON_DATA_EXTEND, USN_REASON_DATA_OVERWRITE, USN_REASON_DATA_TRUNCATION,
-    USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE, USN_REASON_RENAME_NEW_NAME, USN_RECORD_V2,
+    USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE, USN_REASON_HARD_LINK_CHANGE,
+    USN_REASON_RENAME_NEW_NAME, USN_RECORD_V2,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 
@@ -39,6 +40,7 @@ pub enum UsnEvent {
         name: String,
         flags: u16,
         modified: i64,
+        is_hard_link: bool,
     },
     Delete {
         file_ref: u64,
@@ -322,7 +324,7 @@ fn scan_volume_mft_inner(handle: HANDLE, drive: &str, index: &mut ArenaIndex) ->
                 return;
             }
 
-            let idx = index.insert_entry(EntryInput {
+            let idx = index.insert_new_link(EntryInput {
                 volume_idx,
                 file_ref,
                 parent_idx: u32::MAX,
@@ -363,14 +365,15 @@ fn poll_usn_inner(handle: HANDLE, journal_id: u64, next_usn: i64) -> Result<UsnP
     let mut cursor_usn = next_usn;
     let mut aligned_buf = vec![0u64; (64 * 1024) / std::mem::size_of::<u64>()];
     let mut name_scratch = String::with_capacity(260);
-    // Coalesce multiple journal entries for the same `file_ref` within this poll batch
-    // while preserving insertion order via `events` + index map.
+    // Coalesce multiple journal entries for the same `(file_ref, parent_ref)` within this poll
+    // batch so distinct hard links created in different directories don't overwrite each other.
     let mut events: Vec<UsnEvent> = Vec::new();
-    let mut seen_idx: FxHashMap<u64, usize> = FxHashMap::default();
+    let mut seen_idx: FxHashMap<(u64, u64), usize> = FxHashMap::default();
 
     let reason_mask = USN_REASON_FILE_CREATE
         | USN_REASON_FILE_DELETE
         | USN_REASON_RENAME_NEW_NAME
+        | USN_REASON_HARD_LINK_CHANGE
         | USN_REASON_DATA_EXTEND
         | USN_REASON_DATA_OVERWRITE
         | USN_REASON_DATA_TRUNCATION
@@ -438,28 +441,32 @@ fn poll_usn_inner(handle: HANDLE, journal_id: u64, next_usn: i64) -> Result<UsnP
                 return;
             }
 
-            let ev = if (rec.Reason & USN_REASON_FILE_DELETE) != 0 {
-                UsnEvent::Delete { file_ref }
+            let (coalesce_key, ev) = if (rec.Reason & USN_REASON_FILE_DELETE) != 0 {
+                ((file_ref, u64::MAX), UsnEvent::Delete { file_ref })
             } else {
                 decode_utf16le_into(name_utf16, &mut name_scratch);
                 if name_scratch.is_empty() {
                     return;
                 }
-                UsnEvent::CreateOrUpdate {
-                    file_ref,
-                    parent_ref,
-                    name: name_scratch.clone(),
-                    flags: map_win_attrs(rec.FileAttributes),
-                    modified: filetime_to_unix_secs(rec.TimeStamp),
-                }
+                (
+                    (file_ref, parent_ref),
+                    UsnEvent::CreateOrUpdate {
+                        file_ref,
+                        parent_ref,
+                        name: name_scratch.clone(),
+                        flags: map_win_attrs(rec.FileAttributes),
+                        modified: filetime_to_unix_secs(rec.TimeStamp),
+                        is_hard_link: (rec.Reason & USN_REASON_HARD_LINK_CHANGE) != 0,
+                    },
+                )
             };
 
-            if let Some(&pos) = seen_idx.get(&file_ref) {
+            if let Some(&pos) = seen_idx.get(&coalesce_key) {
                 events[pos] = ev;
             } else {
                 let pos = events.len();
                 events.push(ev);
-                seen_idx.insert(file_ref, pos);
+                seen_idx.insert(coalesce_key, pos);
             }
         });
     }

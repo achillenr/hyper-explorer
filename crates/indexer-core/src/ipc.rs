@@ -6,7 +6,7 @@ use std::io::Read;
 
 pub const PIPE_NAME: &str = r"\\.\pipe\hyper_explorer_idx";
 pub const IPC_MAGIC: [u8; 4] = *b"HXIP";
-pub const IPC_PROTOCOL_VERSION: u16 = 2;
+pub const IPC_PROTOCOL_VERSION: u16 = 3;
 /// Hard upper bound on a single IPC frame (512 MiB) to prevent OOM DoS from malformed headers.
 pub const MAX_IPC_FRAME_BYTES: usize = 512 * 1024 * 1024;
 const FRAME_HEADER_LEN: usize = 10; // 4 bytes magic + 2 bytes version + 4 bytes payload length
@@ -21,6 +21,7 @@ pub enum IndexDelta {
         flags: u16,
         size: u64,
         modified: i64,
+        is_hard_link: bool,
     },
     Delete {
         volume: String,
@@ -28,10 +29,21 @@ pub enum IndexDelta {
     },
 }
 
+/// Compact metadata enrichment update (24 bytes) streamed in batches after MFT scan
+/// so `size:` and `dm:` queries work across entire NTFS volumes without slowing startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetaUpdate {
+    pub volume_idx: u16,
+    pub file_ref: u64,
+    pub size: u64,
+    pub modified: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ServiceMessage {
     FullSnapshot(ArenaIndex),
     DeltaBatch(Vec<IndexDelta>),
+    MetaBatch(Vec<MetaUpdate>),
     Heartbeat,
 }
 
@@ -41,6 +53,7 @@ pub enum ServiceMessage {
 pub enum ServiceMessageRef<'a> {
     FullSnapshot(&'a ArenaIndex),
     DeltaBatch(&'a [IndexDelta]),
+    MetaBatch(&'a [MetaUpdate]),
     Heartbeat,
 }
 
@@ -153,12 +166,26 @@ mod tests {
             flags: 0,
             size: 512,
             modified: 1_700_000_500,
+            is_hard_link: false,
         }];
         let delta_frame = encode_frame(&ServiceMessageRef::DeltaBatch(&deltas)).unwrap();
         let mut cursor = Cursor::new(delta_frame);
         match read_frame(&mut cursor).unwrap() {
             ServiceMessage::DeltaBatch(got) => assert_eq!(got, deltas),
             _ => panic!("Expected DeltaBatch"),
+        }
+
+        let metas = vec![MetaUpdate {
+            volume_idx: vol,
+            file_ref: 101,
+            size: 9999,
+            modified: 1_700_000_999,
+        }];
+        let meta_frame = encode_frame(&ServiceMessageRef::MetaBatch(&metas)).unwrap();
+        let mut cursor = Cursor::new(meta_frame);
+        match read_frame(&mut cursor).unwrap() {
+            ServiceMessage::MetaBatch(got) => assert_eq!(got, metas),
+            _ => panic!("Expected MetaBatch"),
         }
     }
 
@@ -171,7 +198,7 @@ mod tests {
         let mut cursor = Cursor::new(oversized);
         assert!(read_frame(&mut cursor).is_err());
 
-        let bad_magic = b"NOPE\x02\x00\x00\x00\x00\x00";
+        let bad_magic = b"NOPE\x03\x00\x00\x00\x00\x00";
         let mut cursor = Cursor::new(bad_magic.as_slice());
         assert!(read_frame(&mut cursor).is_err());
     }

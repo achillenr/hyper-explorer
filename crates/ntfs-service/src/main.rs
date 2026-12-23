@@ -1,11 +1,11 @@
 use anyhow::{Context, Result};
 use crossbeam_channel::{bounded, RecvTimeoutError, Sender, TrySendError};
-use indexer_core::ipc::{encode_frame, IndexDelta, ServiceMessageRef, PIPE_NAME};
+use indexer_core::ipc::{encode_frame, IndexDelta, MetaUpdate, ServiceMessageRef, PIPE_NAME};
 use indexer_core::ntfs::{
     enumerate_ntfs_drives, poll_usn_journal, scan_volume_mft, UsnEvent, UsnPollOutcome,
 };
 use indexer_core::ArenaIndex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -48,6 +48,7 @@ const CLIENT_QUEUE_CAPACITY: usize = 256;
 const MAX_CONCURRENT_CLIENTS: usize = 16;
 /// Maximum time allowed for a client to drain a single framed write before disconnection.
 const PIPE_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const ENRICH_BATCH_SIZE: usize = 2_048;
 
 static CONSOLE_RUNNING: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 
@@ -256,6 +257,15 @@ fn run_service_loop(running: Arc<AtomicBool>) -> Result<()> {
         run_usn_watcher(watcher_index, watcher_clients, watcher_running);
     });
 
+    // Background progressive metadata enricher (populates MFT file sizes & exact mtimes
+    // without slowing initial startup, streaming compact MetaBatch updates to UI clients)
+    let enricher_index = shared_index.clone();
+    let enricher_clients = clients.clone();
+    let enricher_running = running.clone();
+    let enricher_handle = std::thread::spawn(move || {
+        run_metadata_enricher(enricher_index, enricher_clients, enricher_running);
+    });
+
     // Hardened Named Pipe server loop (multi-client + OVERLAPPED clean shutdown)
     let pipe_security = PipeSecurity::new()?;
     let wide_pipe: Vec<u16> = std::ffi::OsStr::new(PIPE_NAME)
@@ -346,7 +356,100 @@ fn run_service_loop(running: Arc<AtomicBool>) -> Result<()> {
     }
 
     let _ = watcher_handle.join();
+    let _ = enricher_handle.join();
     Ok(())
+}
+
+/// Low-priority background worker that progressively populates exact file sizes and
+/// timestamps for MFT entries (`FSCTL_ENUM_USN_DATA` does not carry file sizes).
+/// Uses `symlink_metadata` so symlinks and OneDrive cloud placeholders are never hydrated.
+fn run_metadata_enricher(
+    shared_index: Arc<RwLock<ArenaIndex>>,
+    clients: ClientList,
+    running: Arc<AtomicBool>,
+) {
+    let mut cursor: usize = 0;
+    let mut enriched_total: usize = 0;
+    let mut seen_refs: HashSet<(u16, u64)> = HashSet::with_capacity(ENRICH_BATCH_SIZE);
+
+    loop {
+        if !running.load(Ordering::Acquire) {
+            return;
+        }
+
+        let batch: Vec<(u16, u64, String)> = {
+            let guard = shared_index.read().unwrap_or_else(|e| e.into_inner());
+            let total = guard.records.len();
+            if cursor >= total {
+                break;
+            }
+            seen_refs.clear();
+            let mut out = Vec::with_capacity(ENRICH_BATCH_SIZE);
+            while cursor < total && out.len() < ENRICH_BATCH_SIZE {
+                let idx = cursor;
+                cursor += 1;
+                let rec = &guard.records[idx];
+                if rec.is_tombstone() || rec.is_dir() || rec.size > 0 {
+                    continue;
+                }
+                if seen_refs.insert((rec.volume_idx, rec.file_ref)) {
+                    let full_path = guard.full_path_of(idx as u32);
+                    if !full_path.is_empty() {
+                        out.push((rec.volume_idx, rec.file_ref, full_path));
+                    }
+                }
+            }
+            out
+        };
+
+        if batch.is_empty() {
+            continue;
+        }
+
+        let mut updates = Vec::with_capacity(batch.len());
+        for (volume_idx, file_ref, path) in batch {
+            if !running.load(Ordering::Acquire) {
+                return;
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                if meta.is_file() {
+                    let size = meta.len();
+                    let modified = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    if size > 0 || modified > 0 {
+                        updates.push(MetaUpdate {
+                            volume_idx,
+                            file_ref,
+                            size,
+                            modified,
+                        });
+                    }
+                }
+            }
+        }
+
+        if !updates.is_empty() {
+            enriched_total += updates.len();
+            {
+                let mut guard = shared_index.write().unwrap_or_else(|e| e.into_inner());
+                guard.apply_meta_batch(&updates);
+            }
+            if has_connected_clients(&clients) {
+                if let Ok(frame) = encode_frame(&ServiceMessageRef::MetaBatch(&updates)) {
+                    broadcast_frame(&clients, Arc::new(frame));
+                }
+            }
+        }
+
+        // Stay gentle on disk I/O so interactive user workloads remain unaffected.
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    info!("Background MFT metadata enrichment complete ({enriched_total} files updated)");
 }
 
 fn run_usn_watcher(
@@ -395,6 +498,7 @@ fn run_usn_watcher(
                                     name,
                                     flags,
                                     modified,
+                                    is_hard_link,
                                 } => {
                                     deltas.push(IndexDelta::Upsert {
                                         volume: drive.clone(),
@@ -404,6 +508,7 @@ fn run_usn_watcher(
                                         flags,
                                         size: 0,
                                         modified,
+                                        is_hard_link,
                                     });
                                 }
                                 UsnEvent::Delete { file_ref } => {
@@ -473,7 +578,7 @@ fn run_usn_watcher(
                         if let Some(&idx) = guard.ref_to_idx.get(&(vol_idx, *file_ref)) {
                             if !guard.records[idx as usize].is_dir() {
                                 let full_path = guard.full_path_of(idx);
-                                if let Ok(meta) = std::fs::metadata(&full_path) {
+                                if let Ok(meta) = std::fs::symlink_metadata(&full_path) {
                                     let real_size = meta.len();
                                     let real_mtime = meta
                                         .modified()
@@ -483,10 +588,9 @@ fn run_usn_watcher(
                                         .unwrap_or(*modified);
                                     *size = real_size;
                                     *modified = real_mtime;
-                                    guard.records[idx as usize].size = real_size;
-                                    if real_mtime > 0 {
-                                        guard.records[idx as usize].modified = real_mtime;
-                                    }
+                                    guard.update_meta_by_ref(
+                                        vol_idx, *file_ref, real_size, real_mtime,
+                                    );
                                 }
                             }
                         }

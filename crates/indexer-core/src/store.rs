@@ -1,4 +1,4 @@
-use crate::ipc::IndexDelta;
+use crate::ipc::{IndexDelta, MetaUpdate};
 use anyhow::{bail, Context, Result};
 use bincode::Options;
 use rustc_hash::FxHashMap;
@@ -12,7 +12,7 @@ pub const FLAG_IS_HIDDEN: u16 = 1 << 1;
 pub const FLAG_IS_SYSTEM: u16 = 1 << 2;
 pub const FLAG_TOMBSTONE: u16 = 1 << 15;
 
-const SNAPSHOT_MAGIC: [u8; 8] = *b"HXIDX\0\0\x02";
+const SNAPSHOT_MAGIC: [u8; 8] = *b"HXIDX\0\0\x03";
 const MAX_SNAPSHOT_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB safety cap
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -73,6 +73,9 @@ pub struct ArenaIndex {
     pub names_arena: Vec<u8>,
     pub records: Vec<FileEntry>,
     pub ref_to_idx: FxHashMap<(u16, u64), u32>,
+    /// Sparse map storing additional record indices for NTFS files with multiple hard links
+    /// sharing the same `(volume_idx, file_ref)`. Zero overhead for single-link files.
+    pub hard_links: FxHashMap<(u16, u64), Vec<u32>>,
     pub usn_cursors: Vec<(String, i64, u64)>,
     pub live_count: usize,
 }
@@ -88,6 +91,7 @@ impl ArenaIndex {
             names_arena: Vec::with_capacity(entries.saturating_mul(20)),
             records: Vec::with_capacity(entries),
             ref_to_idx: FxHashMap::with_capacity_and_hasher(entries, Default::default()),
+            hard_links: FxHashMap::default(),
             usn_cursors: Vec::new(),
             live_count: 0,
         }
@@ -237,17 +241,131 @@ impl ArenaIndex {
         idx
     }
 
+    /// Inserts a record while preserving NTFS hard links: if a file with the same
+    /// `(volume_idx, file_ref)` already exists, appends an additional record in `hard_links`
+    /// instead of overwriting the primary link (e.g. `System32` + `WinSxS` hard links).
+    /// Directories cannot have hard links on NTFS and always update in place.
+    pub fn insert_new_link(&mut self, input: EntryInput<'_>) -> u32 {
+        let is_dir = (input.flags & FLAG_IS_DIR) != 0;
+        let key = (input.volume_idx, input.file_ref);
+        if is_dir || !self.ref_to_idx.contains_key(&key) {
+            return self.insert_entry(input);
+        }
+
+        let clipped = Self::clip_name(input.name);
+        let ext_hash = Self::compute_ext_hash(clipped, false);
+        let clean_flags = input.flags & !FLAG_TOMBSTONE;
+        let (name_offset, name_len) = self.push_name(clipped);
+        let idx = self.records.len() as u32;
+        let safe_parent = if input.parent_idx == idx {
+            u32::MAX
+        } else {
+            input.parent_idx
+        };
+
+        self.records.push(FileEntry {
+            volume_idx: input.volume_idx,
+            flags: clean_flags,
+            parent_idx: safe_parent,
+            name_offset,
+            name_len,
+            ext_hash,
+            size: input.size,
+            modified: input.modified,
+            file_ref: input.file_ref,
+        });
+        self.hard_links.entry(key).or_default().push(idx);
+        self.live_count += 1;
+        idx
+    }
+
+    /// Finds an existing record matching `(volume_idx, file_ref, parent_idx, name)` across
+    /// both the primary `ref_to_idx` slot and any `hard_links` entries.
+    fn find_matching_link(
+        &self,
+        volume_idx: u16,
+        file_ref: u64,
+        parent_idx: u32,
+        name: &str,
+    ) -> Option<u32> {
+        let key = (volume_idx, file_ref);
+        if let Some(&primary) = self.ref_to_idx.get(&key) {
+            if let Some(rec) = self.records.get(primary as usize) {
+                if rec.parent_idx == parent_idx && self.name_of(primary) == name {
+                    return Some(primary);
+                }
+            }
+        }
+        if let Some(extras) = self.hard_links.get(&key) {
+            for &idx in extras {
+                if let Some(rec) = self.records.get(idx as usize) {
+                    if rec.parent_idx == parent_idx && self.name_of(idx) == name {
+                        return Some(idx);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Updates `size` and `modified` on the primary entry and all hard links sharing
+    /// `(volume_idx, file_ref)` (in NTFS, all hard links share the same MFT `$DATA` size).
+    pub fn update_meta_by_ref(&mut self, volume_idx: u16, file_ref: u64, size: u64, modified: i64) {
+        let key = (volume_idx, file_ref);
+        if let Some(&primary) = self.ref_to_idx.get(&key) {
+            if let Some(rec) = self.records.get_mut(primary as usize) {
+                if !rec.is_dir() && !rec.is_tombstone() {
+                    rec.size = size;
+                    if modified > 0 {
+                        rec.modified = modified;
+                    }
+                }
+            }
+        }
+        if let Some(extras) = self.hard_links.get(&key) {
+            for &idx in extras {
+                if let Some(rec) = self.records.get_mut(idx as usize) {
+                    if !rec.is_dir() && !rec.is_tombstone() {
+                        rec.size = size;
+                        if modified > 0 {
+                            rec.modified = modified;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn apply_meta_batch(&mut self, updates: &[MetaUpdate]) {
+        for u in updates {
+            self.update_meta_by_ref(u.volume_idx, u.file_ref, u.size, u.modified);
+        }
+    }
+
     pub fn remove_by_ref(&mut self, volume_idx: u16, file_ref: u64) -> bool {
-        if let Some(&idx) = self.ref_to_idx.get(&(volume_idx, file_ref)) {
+        let key = (volume_idx, file_ref);
+        let mut removed = false;
+        if let Some(&idx) = self.ref_to_idx.get(&key) {
             if let Some(entry) = self.records.get_mut(idx as usize) {
                 if !entry.is_tombstone() {
                     entry.flags |= FLAG_TOMBSTONE;
                     self.live_count = self.live_count.saturating_sub(1);
-                    return true;
+                    removed = true;
                 }
             }
         }
-        false
+        if let Some(extras) = self.hard_links.get(&key) {
+            for &idx in extras {
+                if let Some(entry) = self.records.get_mut(idx as usize) {
+                    if !entry.is_tombstone() {
+                        entry.flags |= FLAG_TOMBSTONE;
+                        self.live_count = self.live_count.saturating_sub(1);
+                        removed = true;
+                    }
+                }
+            }
+        }
+        removed
     }
 
     /// Removes all entries belonging to a volume before rescanning it (e.g. after USN journal reset).
@@ -272,6 +390,7 @@ impl ArenaIndex {
                 flags,
                 size,
                 modified,
+                is_hard_link,
             } => {
                 let vol_idx = self.add_volume(volume.as_str());
                 let parent_idx = self
@@ -284,7 +403,7 @@ impl ArenaIndex {
                             .is_some_and(|r| !r.is_tombstone())
                     })
                     .unwrap_or(u32::MAX);
-                self.insert_entry(EntryInput {
+                let input = EntryInput {
                     volume_idx: vol_idx,
                     file_ref: *file_ref,
                     parent_idx,
@@ -292,7 +411,28 @@ impl ArenaIndex {
                     flags: *flags,
                     size: *size,
                     modified: *modified,
-                });
+                };
+                if *is_hard_link && (*flags & FLAG_IS_DIR) == 0 {
+                    if let Some(existing_idx) =
+                        self.find_matching_link(vol_idx, *file_ref, parent_idx, name)
+                    {
+                        let entry = &mut self.records[existing_idx as usize];
+                        if entry.is_tombstone() {
+                            entry.flags &= !FLAG_TOMBSTONE;
+                            self.live_count += 1;
+                        }
+                        if *size > 0 {
+                            entry.size = *size;
+                        }
+                        if *modified > 0 {
+                            entry.modified = *modified;
+                        }
+                    } else {
+                        self.insert_new_link(input);
+                    }
+                } else {
+                    self.insert_entry(input);
+                }
             }
             IndexDelta::Delete { volume, file_ref } => {
                 let vol_idx = self.add_volume(volume.as_str());
@@ -324,19 +464,32 @@ impl ArenaIndex {
                 else {
                     continue;
                 };
-                if let (Some(&idx), Some(&parent_idx)) = (
-                    self.ref_to_idx.get(&(vol_idx, *file_ref)),
-                    self.ref_to_idx.get(&(vol_idx, *parent_ref)),
-                ) {
-                    if parent_idx != idx
-                        && self
-                            .records
-                            .get(parent_idx as usize)
-                            .is_some_and(|r| !r.is_tombstone())
-                    {
+                let Some(&parent_idx) = self.ref_to_idx.get(&(vol_idx, *parent_ref)) else {
+                    continue;
+                };
+                if !self
+                    .records
+                    .get(parent_idx as usize)
+                    .is_some_and(|r| !r.is_tombstone())
+                {
+                    continue;
+                }
+                if let Some(&idx) = self.ref_to_idx.get(&(vol_idx, *file_ref)) {
+                    if parent_idx != idx {
                         if let Some(rec) = self.records.get_mut(idx as usize) {
                             if rec.parent_idx == u32::MAX {
                                 rec.parent_idx = parent_idx;
+                            }
+                        }
+                    }
+                }
+                if let Some(extras) = self.hard_links.get(&(vol_idx, *file_ref)) {
+                    for &idx in extras {
+                        if parent_idx != idx {
+                            if let Some(rec) = self.records.get_mut(idx as usize) {
+                                if rec.parent_idx == u32::MAX {
+                                    rec.parent_idx = parent_idx;
+                                }
                             }
                         }
                     }
@@ -395,6 +548,7 @@ impl ArenaIndex {
 
         let mut new_ref_to_idx =
             FxHashMap::with_capacity_and_hasher(new_records.len(), Default::default());
+        let mut new_hard_links: FxHashMap<(u16, u64), Vec<u32>> = FxHashMap::default();
 
         for (new_i, rec) in new_records.iter_mut().enumerate() {
             if rec.parent_idx != u32::MAX {
@@ -408,17 +562,24 @@ impl ArenaIndex {
                     mapped
                 };
             }
-            new_ref_to_idx.insert((rec.volume_idx, rec.file_ref), new_i as u32);
+            let key = (rec.volume_idx, rec.file_ref);
+            if let std::collections::hash_map::Entry::Vacant(e) = new_ref_to_idx.entry(key) {
+                e.insert(new_i as u32);
+            } else {
+                new_hard_links.entry(key).or_default().push(new_i as u32);
+            }
         }
 
         new_records.shrink_to_fit();
         new_arena.shrink_to_fit();
         new_ref_to_idx.shrink_to_fit();
+        new_hard_links.shrink_to_fit();
 
         self.live_count = new_records.len();
         self.records = new_records;
         self.names_arena = new_arena;
         self.ref_to_idx = new_ref_to_idx;
+        self.hard_links = new_hard_links;
     }
 
     /// Validates all internal invariants so untrusted or corrupted snapshots/IPC payloads
@@ -467,6 +628,17 @@ impl ArenaIndex {
             }
             if vol_len > 0 && (vol as usize) >= vol_len {
                 bail!("ref_to_idx references out-of-bounds volume {vol}");
+            }
+        }
+
+        for (&(vol, _), indices) in &self.hard_links {
+            if vol_len > 0 && (vol as usize) >= vol_len {
+                bail!("hard_links references out-of-bounds volume {vol}");
+            }
+            for &idx in indices {
+                if (idx as usize) >= rec_len {
+                    bail!("hard_links points to out-of-bounds record {idx}");
+                }
             }
         }
 
@@ -811,6 +983,7 @@ mod tests {
                 flags: 0,
                 size: 64,
                 modified: 1_700_000_000,
+                is_hard_link: false,
             },
             IndexDelta::Upsert {
                 volume: "C:\\".to_string(),
@@ -820,6 +993,7 @@ mod tests {
                 flags: FLAG_IS_DIR,
                 size: 0,
                 modified: 1_700_000_000,
+                is_hard_link: false,
             },
         ];
 
@@ -827,6 +1001,77 @@ mod tests {
         let vol = idx.add_volume("C:\\");
         let child_idx = *idx.ref_to_idx.get(&(vol, 200)).unwrap();
         assert_eq!(idx.full_path_of(child_idx), r"C:\ParentDir\child.txt");
+        assert!(idx.validate().is_ok());
+    }
+
+    #[test]
+    fn test_hard_links_preserve_both_paths_update_meta_and_compact() {
+        let mut idx = ArenaIndex::new();
+        let vol = idx.add_volume("C:\\");
+        let sys32 = idx.insert_entry(EntryInput {
+            volume_idx: vol,
+            file_ref: 10,
+            parent_idx: u32::MAX,
+            name: "System32",
+            flags: FLAG_IS_DIR,
+            size: 0,
+            modified: 100,
+        });
+        let winsxs = idx.insert_entry(EntryInput {
+            volume_idx: vol,
+            file_ref: 11,
+            parent_idx: u32::MAX,
+            name: "WinSxS",
+            flags: FLAG_IS_DIR,
+            size: 0,
+            modified: 100,
+        });
+
+        // Two hard links sharing identical file_ref (42) and filename ("kernel32.dll")
+        let link1 = idx.insert_new_link(EntryInput {
+            volume_idx: vol,
+            file_ref: 42,
+            parent_idx: sys32,
+            name: "kernel32.dll",
+            flags: 0,
+            size: 0,
+            modified: 1000,
+        });
+        let link2 = idx.insert_new_link(EntryInput {
+            volume_idx: vol,
+            file_ref: 42,
+            parent_idx: winsxs,
+            name: "kernel32.dll",
+            flags: 0,
+            size: 0,
+            modified: 1000,
+        });
+
+        assert_ne!(link1, link2);
+        assert_eq!(idx.live_count, 4);
+        assert_eq!(idx.full_path_of(link1), r"C:\System32\kernel32.dll");
+        assert_eq!(idx.full_path_of(link2), r"C:\WinSxS\kernel32.dll");
+
+        // Meta update propagates to ALL hard links sharing (vol, 42)
+        idx.apply_meta_batch(&[MetaUpdate {
+            volume_idx: vol,
+            file_ref: 42,
+            size: 750_000,
+            modified: 1_750_000_000,
+        }]);
+        assert_eq!(idx.records[link1 as usize].size, 750_000);
+        assert_eq!(idx.records[link2 as usize].size, 750_000);
+        assert_eq!(idx.records[link2 as usize].modified, 1_750_000_000);
+
+        // Compaction preserves both hard links and passes validation
+        idx.compact();
+        assert_eq!(idx.live_count, 4);
+        assert!(idx.validate().is_ok());
+        assert_eq!(idx.hard_links.get(&(vol, 42)).map(|v| v.len()), Some(1));
+
+        // Removing by file_ref tombstones both hard links
+        assert!(idx.remove_by_ref(vol, 42));
+        assert_eq!(idx.live_count, 2);
         assert!(idx.validate().is_ok());
     }
 }
