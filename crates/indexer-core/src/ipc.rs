@@ -6,7 +6,7 @@ use std::io::Read;
 
 pub const PIPE_NAME: &str = r"\\.\pipe\hyper_explorer_idx";
 pub const IPC_MAGIC: [u8; 4] = *b"HXIP";
-pub const IPC_PROTOCOL_VERSION: u16 = 3;
+pub const IPC_PROTOCOL_VERSION: u16 = 4;
 /// Hard upper bound on a single IPC frame (512 MiB) to prevent OOM DoS from malformed headers.
 pub const MAX_IPC_FRAME_BYTES: usize = 512 * 1024 * 1024;
 const FRAME_HEADER_LEN: usize = 10; // 4 bytes magic + 2 bytes version + 4 bytes payload length
@@ -26,6 +26,13 @@ pub enum IndexDelta {
     Delete {
         volume: String,
         file_ref: u64,
+    },
+    /// Removes a single hard link without deleting other surviving links for the same `file_ref`.
+    DeleteLink {
+        volume: String,
+        file_ref: u64,
+        parent_ref: u64,
+        name: String,
     },
 }
 
@@ -198,7 +205,7 @@ mod tests {
         let mut cursor = Cursor::new(oversized);
         assert!(read_frame(&mut cursor).is_err());
 
-        let bad_magic = b"NOPE\x03\x00\x00\x00\x00\x00";
+        let bad_magic = b"NOPE\x04\x00\x00\x00\x00\x00";
         let mut cursor = Cursor::new(bad_magic.as_slice());
         assert!(read_frame(&mut cursor).is_err());
     }
@@ -210,9 +217,9 @@ mod tests {
             b"HX",
             b"HXIP",
             b"HXIP\x01\x00\x00\x00\x00\x00",    // wrong version
-            b"HXIP\x03\x00\x05\x00\x00\x00abc", // truncated payload
-            b"HXIP\x03\x00\x04\x00\x00\x00\xFF\xFF\xFF\xFF", // bogus bincode variant
-            b"HXIP\x03\x00\x09\x00\x00\x00\x00\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF", // huge varint len
+            b"HXIP\x04\x00\x05\x00\x00\x00abc", // truncated payload
+            b"HXIP\x04\x00\x04\x00\x00\x00\xFF\xFF\xFF\xFF", // bogus bincode variant
+            b"HXIP\x04\x00\x09\x00\x00\x00\x00\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF", // huge varint len
         ];
         for raw in cases {
             let mut cursor = Cursor::new(*raw);

@@ -3,11 +3,13 @@
 mod app;
 mod icon;
 mod pipe_client;
+mod prefs;
 mod shell;
 mod workers;
 
 use app::HyperExplorerApp;
 use eframe::egui;
+use prefs::UserPrefs;
 use std::path::PathBuf;
 use tracing::error;
 
@@ -25,12 +27,13 @@ fn main() -> eframe::Result<()> {
     }
 
     let launcher_mode = args.iter().any(|a| a == "--launcher");
+    let saved_prefs = UserPrefs::load();
     let (init_w, init_h, title) = if launcher_mode {
         (760.0, 480.0, "HyperExplorer — Launcher Rapide")
     } else {
         (
-            1280.0,
-            820.0,
+            saved_prefs.window_width,
+            saved_prefs.window_height,
             "HyperExplorer — Explorateur Natif Ultra-Rapide",
         )
     };
@@ -50,7 +53,11 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| {
             egui_extras::install_image_loaders(&cc.egui_ctx);
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
-            Ok(Box::new(HyperExplorerApp::new(cc, launcher_mode)))
+            Ok(Box::new(HyperExplorerApp::new(
+                cc,
+                launcher_mode,
+                saved_prefs,
+            )))
         }),
     )
 }

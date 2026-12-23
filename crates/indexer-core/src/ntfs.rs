@@ -22,6 +22,7 @@ use windows::Win32::System::Ioctl::{
 };
 use windows::Win32::System::IO::DeviceIoControl;
 
+const DRIVE_REMOVABLE: u32 = 2;
 const DRIVE_FIXED: u32 = 3;
 const GENERIC_READ_ACCESS: u32 = 0x8000_0000;
 const MFT_REF_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
@@ -91,7 +92,7 @@ pub fn enumerate_ntfs_drives() -> Vec<String> {
         let root = format!("{letter}:\\");
         let wide_root = to_wide(&root);
         let drive_type = unsafe { GetDriveTypeW(PCWSTR(wide_root.as_ptr())) };
-        if drive_type != DRIVE_FIXED {
+        if drive_type != DRIVE_FIXED && drive_type != DRIVE_REMOVABLE {
             continue;
         }
         let mut fs_name = [0u16; 32];

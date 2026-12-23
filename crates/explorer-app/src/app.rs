@@ -1,7 +1,8 @@
 use crate::pipe_client::{start_index_sync, IndexStatus};
+use crate::prefs::UserPrefs;
 use crate::shell::{
-    copy_or_move_items, delete_to_recycle_bin, list_drives, open_item, reveal_in_windows_explorer,
-    validate_new_filename,
+    copy_or_move_items, delete_to_recycle_bin, list_drives, open_item, rename_no_replace,
+    reveal_in_windows_explorer, validate_new_filename,
 };
 use crate::workers::{
     collect_files_bfs, format_size, sort_rows, DirLoadWorker, DisplayRow, NameSearchWorker,
@@ -197,10 +198,13 @@ pub struct HyperExplorerApp {
 
     // Selection & Async Preview
     selected_path: Option<PathBuf>,
+    selected_paths: Vec<PathBuf>,
+    selection_anchor: Option<usize>,
     selected_meta: Option<SelectedMeta>,
     preview_visible: bool,
     preview_content: Option<PreviewContent>,
     preview_gen: u64,
+    last_window_size: [f32; 2],
 
     // Clipboard, Async File Ops, Rename & New Folder
     clipboard: Option<(Vec<PathBuf>, bool)>,
@@ -215,7 +219,7 @@ pub struct HyperExplorerApp {
 }
 
 impl HyperExplorerApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, launcher_mode: bool) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, launcher_mode: bool, prefs: UserPrefs) -> Self {
         let shared_index = Arc::new(RwLock::new(ArenaIndex::new()));
         let index_status = Arc::new(RwLock::new(IndexStatus::Loading));
         let index_version = Arc::new(AtomicU64::new(0));
@@ -239,8 +243,8 @@ impl HyperExplorerApp {
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("C:\\"));
 
-        let sort_col = SortColumn::Name;
-        let sort_asc = true;
+        let sort_col = prefs.sort_col;
+        let sort_asc = prefs.sort_asc;
         let first_tab = TabState::new(1, start_dir.clone());
         dir_load_worker.submit(1, 1, start_dir, sort_col, sort_asc);
 
@@ -277,10 +281,13 @@ impl HyperExplorerApp {
             content_result_rx: None,
             pending_content_search: None,
             selected_path: None,
+            selected_paths: Vec::new(),
+            selection_anchor: None,
             selected_meta: None,
-            preview_visible: true,
+            preview_visible: prefs.preview_visible,
             preview_content: None,
             preview_gen: 0,
+            last_window_size: [prefs.window_width, prefs.window_height],
             clipboard: None,
             file_op_rx: None,
             renaming_path: None,
@@ -540,6 +547,8 @@ impl HyperExplorerApp {
             if !outcome.deleted_paths.is_empty() {
                 self.search_results
                     .retain(|r| !outcome.deleted_paths.iter().any(|d| d == &r.path));
+                self.selected_paths
+                    .retain(|p| !outcome.deleted_paths.iter().any(|d| d == p));
                 if self
                     .selected_path
                     .as_ref()
@@ -699,24 +708,48 @@ impl HyperExplorerApp {
         {
             self.request_active_tab_reload();
         }
+        if ctx.input(|i| i.key_pressed(egui::Key::Backspace)) && self.tabs[self.active_tab].go_up()
+        {
+            self.request_active_tab_reload();
+        }
+        // Keyboard table navigation (ArrowUp / ArrowDown / Enter)
+        if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+            self.move_table_selection(1, ctx);
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+            self.move_table_selection(-1, ctx);
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+            if let Some(path) = self.selected_path.clone() {
+                if path.is_dir() {
+                    self.clear_search();
+                    self.navigate_active_tab(path);
+                } else if let Err(e) = open_item(&path) {
+                    self.status_message = format!("Erreur ouverture : {e}");
+                }
+            }
+        }
         if ctx.input(|i| i.key_pressed(egui::Key::F2)) {
             if let Some(path) = self.selected_path.clone() {
                 self.begin_rename(path);
             }
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Delete)) && self.file_op_rx.is_none() {
-            if let Some(path) = self.selected_path.clone() {
-                self.spawn_delete_async(vec![path], ctx);
+            let targets = self.active_selection_list();
+            if !targets.is_empty() {
+                self.spawn_delete_async(targets, ctx);
             }
         }
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::C)) {
-            if let Some(path) = self.selected_path.clone() {
-                self.clipboard = Some((vec![path], false));
+            let targets = self.active_selection_list();
+            if !targets.is_empty() {
+                self.clipboard = Some((targets, false));
             }
         }
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::X)) {
-            if let Some(path) = self.selected_path.clone() {
-                self.clipboard = Some((vec![path], true));
+            let targets = self.active_selection_list();
+            if !targets.is_empty() {
+                self.clipboard = Some((targets, true));
             }
         }
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::V))
@@ -777,6 +810,99 @@ impl HyperExplorerApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(760.0, 480.0)));
         } else {
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1280.0, 820.0)));
+        }
+    }
+
+    fn save_prefs(&self) {
+        UserPrefs {
+            preview_visible: self.preview_visible,
+            sort_col: self.sort_col,
+            sort_asc: self.sort_asc,
+            window_width: self.last_window_size[0],
+            window_height: self.last_window_size[1],
+        }
+        .save();
+    }
+
+    fn active_selection_list(&self) -> Vec<PathBuf> {
+        if !self.selected_paths.is_empty() {
+            self.selected_paths.clone()
+        } else if let Some(ref p) = self.selected_path {
+            vec![p.clone()]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn move_table_selection(&mut self, delta: isize, ctx: &egui::Context) {
+        let is_searching = !self.search_query.trim().is_empty();
+        let rows = if is_searching {
+            &self.search_results
+        } else {
+            &self.tabs[self.active_tab].dir_entries
+        };
+        if rows.is_empty() {
+            return;
+        }
+        let cur_idx = self
+            .selected_path
+            .as_ref()
+            .and_then(|sel| rows.iter().position(|r| &r.path == sel));
+        let next_idx = match cur_idx {
+            Some(i) => (i as isize + delta).clamp(0, rows.len() as isize - 1) as usize,
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    rows.len() - 1
+                }
+            }
+        };
+        let path = rows[next_idx].path.clone();
+        self.selected_paths = vec![path.clone()];
+        self.selection_anchor = Some(next_idx);
+        self.set_selected(path, ctx);
+    }
+
+    fn handle_row_click(
+        &mut self,
+        idx: usize,
+        path: PathBuf,
+        modifiers: egui::Modifiers,
+        ctx: &egui::Context,
+    ) {
+        let is_searching = !self.search_query.trim().is_empty();
+        if modifiers.shift {
+            let anchor = self.selection_anchor.unwrap_or(idx);
+            let (lo, hi) = if anchor <= idx {
+                (anchor, idx)
+            } else {
+                (idx, anchor)
+            };
+            let rows = if is_searching {
+                &self.search_results
+            } else {
+                &self.tabs[self.active_tab].dir_entries
+            };
+            self.selected_paths = rows
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i >= lo && *i <= hi)
+                .map(|(_, r)| r.path.clone())
+                .collect();
+            self.set_selected(path, ctx);
+        } else if modifiers.ctrl {
+            if let Some(pos) = self.selected_paths.iter().position(|p| p == &path) {
+                self.selected_paths.remove(pos);
+            } else {
+                self.selected_paths.push(path.clone());
+            }
+            self.selection_anchor = Some(idx);
+            self.set_selected(path, ctx);
+        } else {
+            self.selected_paths = vec![path.clone()];
+            self.selection_anchor = Some(idx);
+            self.set_selected(path, ctx);
         }
     }
 
@@ -903,42 +1029,32 @@ impl HyperExplorerApp {
                         let submit = ui.button("Valider").clicked()
                             || ((resp.lost_focus() || resp.has_focus()) && enter);
                         if submit {
-                            match validate_new_filename(&self.rename_buffer) {
-                                Ok(valid_name) => {
-                                    let valid_owned = valid_name.to_string();
-                                    if let Some(parent) = renaming.parent() {
-                                        let new_path = parent.join(&valid_owned);
-                                        let case_only_rename = renaming
-                                            .file_name()
-                                            .and_then(|n| n.to_str())
-                                            .is_some_and(|old| {
-                                                old.eq_ignore_ascii_case(&valid_owned)
-                                            });
-                                        if new_path.exists() && !case_only_rename {
-                                            self.status_message = format!(
-                                                "Erreur renommage : '{valid_owned}' existe déjà."
-                                            );
-                                        } else if let Err(e) = std::fs::rename(&renaming, &new_path)
-                                        {
-                                            self.status_message = format!("Erreur renommage : {e}");
-                                        } else {
-                                            for row in &mut self.search_results {
-                                                if row.path == renaming {
-                                                    row.name = valid_owned.clone();
-                                                    row.path = new_path.clone();
-                                                }
-                                            }
-                                            if self.selected_path.as_ref() == Some(&renaming) {
-                                                self.set_selected(new_path, ctx);
-                                            }
-                                            self.status_message.clear();
-                                            self.request_active_tab_reload();
-                                            self.renaming_path = None;
+                            match rename_no_replace(&renaming, &self.rename_buffer) {
+                                Ok(new_path) => {
+                                    let valid_owned = new_path
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().to_string())
+                                        .unwrap_or_default();
+                                    for row in &mut self.search_results {
+                                        if row.path == renaming {
+                                            row.name = valid_owned.clone();
+                                            row.path = new_path.clone();
                                         }
                                     }
+                                    for sel in &mut self.selected_paths {
+                                        if *sel == renaming {
+                                            *sel = new_path.clone();
+                                        }
+                                    }
+                                    if self.selected_path.as_ref() == Some(&renaming) {
+                                        self.set_selected(new_path, ctx);
+                                    }
+                                    self.status_message.clear();
+                                    self.request_active_tab_reload();
+                                    self.renaming_path = None;
                                 }
                                 Err(e) => {
-                                    self.status_message = format!("Nom invalide : {e}");
+                                    self.status_message = format!("{e}");
                                 }
                             }
                         }
@@ -993,11 +1109,18 @@ impl HyperExplorerApp {
 
 impl eframe::App for HyperExplorerApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_prefs();
         self.shutdown.store(true, Ordering::Release);
         self.search_cancel.store(true, Ordering::Release);
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.launcher_mode {
+            let rect = ctx.screen_rect();
+            if rect.width() >= 600.0 && rect.height() >= 380.0 {
+                self.last_window_size = [rect.width(), rect.height()];
+            }
+        }
         self.poll_async_results(ctx);
         self.handle_shortcuts(ctx);
 
@@ -1323,6 +1446,11 @@ impl eframe::App for HyperExplorerApp {
                     ));
                 }
 
+                if self.selected_paths.len() > 1 {
+                    ui.separator();
+                    ui.label(format!("{} sélectionné(s)", self.selected_paths.len()));
+                }
+
                 if let Some((ref clip, is_cut)) = self.clipboard {
                     ui.separator();
                     ui.label(format!(
@@ -1373,7 +1501,7 @@ impl eframe::App for HyperExplorerApp {
 
             let mut nav_target: Option<PathBuf> = None;
             let mut open_target: Option<PathBuf> = None;
-            let mut selected_clicked: Option<PathBuf> = None;
+            let mut selected_clicked: Option<(usize, PathBuf, egui::Modifiers)> = None;
             let mut context_action: Option<(&str, PathBuf)> = None;
             let mut sort_clicked: Option<SortColumn> = None;
 
@@ -1424,14 +1552,16 @@ impl eframe::App for HyperExplorerApp {
                         } else {
                             &self.tabs[self.active_tab].dir_entries[idx]
                         };
-                        let is_selected = self.selected_path.as_ref() == Some(&item.path);
+                        let is_selected = self.selected_path.as_ref() == Some(&item.path)
+                            || self.selected_paths.contains(&item.path);
                         let icon = if item.is_dir { "📁" } else { "📄" };
 
                         row.set_selected(is_selected);
 
                         let mut handle_resp = |resp: egui::Response| {
                             if resp.clicked() {
-                                selected_clicked = Some(item.path.clone());
+                                let mods = resp.ctx.input(|i| i.modifiers);
+                                selected_clicked = Some((idx, item.path.clone(), mods));
                             }
                             if resp.double_clicked() {
                                 if item.is_dir {
@@ -1510,9 +1640,10 @@ impl eframe::App for HyperExplorerApp {
 
             if let Some(col) = sort_clicked {
                 self.toggle_sort(col);
+                self.save_prefs();
             }
-            if let Some(p) = selected_clicked {
-                self.set_selected(p, ctx);
+            if let Some((idx, p, mods)) = selected_clicked {
+                self.handle_row_click(idx, p, mods, ctx);
             }
             if let Some(dir) = nav_target {
                 self.clear_search();
@@ -1524,6 +1655,11 @@ impl eframe::App for HyperExplorerApp {
                 }
             }
             if let Some((action, path)) = context_action {
+                let batch_targets = if self.selected_paths.contains(&path) {
+                    self.selected_paths.clone()
+                } else {
+                    vec![path.clone()]
+                };
                 match action {
                     "open" => {
                         if path.is_dir() {
@@ -1538,11 +1674,11 @@ impl eframe::App for HyperExplorerApp {
                             self.status_message = format!("Erreur Explorateur : {e}");
                         }
                     }
-                    "copy" => self.clipboard = Some((vec![path], false)),
-                    "cut" => self.clipboard = Some((vec![path], true)),
+                    "copy" => self.clipboard = Some((batch_targets, false)),
+                    "cut" => self.clipboard = Some((batch_targets, true)),
                     "rename" => self.begin_rename(path),
                     "delete" if self.file_op_rx.is_none() => {
-                        self.spawn_delete_async(vec![path], ctx);
+                        self.spawn_delete_async(batch_targets, ctx);
                     }
                     _ => {}
                 }

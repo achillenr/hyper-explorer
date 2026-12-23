@@ -15,8 +15,67 @@ pub const FLAG_IS_HIDDEN: u16 = 1 << 1;
 pub const FLAG_IS_SYSTEM: u16 = 1 << 2;
 pub const FLAG_TOMBSTONE: u16 = 1 << 15;
 
-const SNAPSHOT_MAGIC: [u8; 8] = *b"HXIDX\0\0\x03";
+const SNAPSHOT_MAGIC: [u8; 8] = *b"HXIDX\0\0\x04";
 const MAX_SNAPSHOT_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB safety cap
+const FNV64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV64_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+struct Fnv64Writer<W> {
+    inner: W,
+    hash: u64,
+    bytes_written: u64,
+}
+
+impl<W: Write> Fnv64Writer<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hash: FNV64_OFFSET,
+            bytes_written: 0,
+        }
+    }
+}
+
+impl<W: Write> Write for Fnv64Writer<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        for &b in &buf[..n] {
+            self.hash ^= b as u64;
+            self.hash = self.hash.wrapping_mul(FNV64_PRIME);
+        }
+        self.bytes_written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+struct Fnv64Reader<R> {
+    inner: R,
+    hash: u64,
+}
+
+impl<R: Read> Fnv64Reader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hash: FNV64_OFFSET,
+        }
+    }
+}
+
+impl<R: Read> Read for Fnv64Reader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        for &b in &buf[..n] {
+            self.hash ^= b as u64;
+            self.hash = self.hash.wrapping_mul(FNV64_PRIME);
+        }
+        Ok(n)
+    }
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct FileEntry {
@@ -368,6 +427,49 @@ impl ArenaIndex {
         removed
     }
 
+    /// Removes only the single hard link matching `(volume_idx, file_ref, parent_idx, name)`
+    /// while preserving all other surviving hard links for the same `file_ref`.
+    pub fn remove_link(
+        &mut self,
+        volume_idx: u16,
+        file_ref: u64,
+        parent_idx: u32,
+        name: &str,
+    ) -> bool {
+        let Some(target_idx) = self.find_matching_link(volume_idx, file_ref, parent_idx, name)
+        else {
+            return false;
+        };
+        let Some(entry) = self.records.get_mut(target_idx as usize) else {
+            return false;
+        };
+        if entry.is_tombstone() {
+            return false;
+        }
+        entry.flags |= FLAG_TOMBSTONE;
+        self.live_count = self.live_count.saturating_sub(1);
+
+        // If the primary slot was removed, promote a surviving hard link to primary so
+        // `ref_to_idx` continues to reference a live record.
+        let key = (volume_idx, file_ref);
+        if self.ref_to_idx.get(&key).copied() == Some(target_idx) {
+            if let Some(extras) = self.hard_links.get_mut(&key) {
+                if let Some(pos) = extras.iter().position(|&idx| {
+                    self.records
+                        .get(idx as usize)
+                        .is_some_and(|r| !r.is_tombstone())
+                }) {
+                    let promoted = extras.swap_remove(pos);
+                    self.ref_to_idx.insert(key, promoted);
+                }
+                if extras.is_empty() {
+                    self.hard_links.remove(&key);
+                }
+            }
+        }
+        true
+    }
+
     /// Removes all entries belonging to a volume before rescanning it (e.g. after USN journal reset).
     pub fn tombstone_volume(&mut self, volume_idx: u16) {
         for rec in &mut self.records {
@@ -440,6 +542,20 @@ impl ArenaIndex {
             IndexDelta::Delete { volume, file_ref } => {
                 let vol_idx = self.add_volume(volume.as_str());
                 self.remove_by_ref(vol_idx, *file_ref);
+            }
+            IndexDelta::DeleteLink {
+                volume,
+                file_ref,
+                parent_ref,
+                name,
+            } => {
+                let vol_idx = self.add_volume(volume.as_str());
+                let parent_idx = self
+                    .ref_to_idx
+                    .get(&(vol_idx, *parent_ref))
+                    .copied()
+                    .unwrap_or(u32::MAX);
+                self.remove_link(vol_idx, *file_ref, parent_idx, name);
             }
         }
     }
@@ -761,9 +877,14 @@ impl ArenaIndex {
             let file = File::create(&tmp_path)?;
             let mut writer = BufWriter::with_capacity(1024 * 1024, file);
             writer.write_all(&SNAPSHOT_MAGIC)?;
+            let mut hasher = Fnv64Writer::new(&mut writer);
             bincode::DefaultOptions::new()
                 .with_limit(MAX_SNAPSHOT_BYTES)
-                .serialize_into(&mut writer, self)?;
+                .serialize_into(&mut hasher, self)?;
+            let checksum = hasher.hash;
+            let payload_len = hasher.bytes_written;
+            writer.write_all(&payload_len.to_le_bytes())?;
+            writer.write_all(&checksum.to_le_bytes())?;
             writer.flush()?;
             Ok(())
         })();
@@ -777,12 +898,14 @@ impl ArenaIndex {
         Ok(())
     }
 
-    /// Loads, bounds-checks, and validates a versioned snapshot from disk.
+    /// Loads, verifies the FNV-64 integrity checksum, bounds-checks, and validates
+    /// a versioned snapshot from disk.
     pub fn load_snapshot(path: &Path) -> Result<Self> {
         let file = File::open(path)?;
         let file_len = file.metadata()?.len();
-        if file_len > MAX_SNAPSHOT_BYTES {
-            bail!("Snapshot size {file_len} exceeds safety limit {MAX_SNAPSHOT_BYTES}");
+        const OVERHEAD: u64 = 8 + 8 + 8; // magic + trailer payload_len + trailer checksum
+        if !(OVERHEAD..=MAX_SNAPSHOT_BYTES + OVERHEAD).contains(&file_len) {
+            bail!("Snapshot size {file_len} is outside valid bounds");
         }
 
         let mut reader = BufReader::with_capacity(1024 * 1024, file);
@@ -792,9 +915,27 @@ impl ArenaIndex {
             bail!("Unsupported or legacy snapshot header");
         }
 
+        let expected_payload_len = file_len - OVERHEAD;
+        let mut hashing_reader = Fnv64Reader::new((&mut reader).take(expected_payload_len));
         let idx: Self = bincode::DefaultOptions::new()
             .with_limit(MAX_SNAPSHOT_BYTES)
-            .deserialize_from(reader)?;
+            .deserialize_from(&mut hashing_reader)?;
+        // Drain any remaining bytes up to the trailer so the hash covers the full payload.
+        let mut drain_buf = [0u8; 1024];
+        while hashing_reader.read(&mut drain_buf)? > 0 {}
+        let computed_hash = hashing_reader.hash;
+
+        let mut trailer = [0u8; 16];
+        reader.read_exact(&mut trailer)?;
+        let stored_len = u64::from_le_bytes(trailer[0..8].try_into().unwrap());
+        let stored_hash = u64::from_le_bytes(trailer[8..16].try_into().unwrap());
+
+        if stored_len != expected_payload_len || stored_hash != computed_hash {
+            bail!(
+                "Snapshot integrity check failed (expected hash {stored_hash:#x}, got {computed_hash:#x})"
+            );
+        }
+
         idx.validate().context("Corrupted index snapshot")?;
         Ok(idx)
     }
@@ -972,11 +1113,74 @@ mod tests {
         assert_eq!(loaded.live_count, 1);
         assert_eq!(loaded.full_path_of(0), r"C:\report.pdf");
 
+        // Flip a single bit in the payload and verify FNV-64 checksum catches silent corruption.
+        let mut bytes = std::fs::read(&path).unwrap();
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0x01;
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(ArenaIndex::load_snapshot(&path).is_err());
+
         // Corrupt header must be rejected cleanly.
         std::fs::write(&path, b"BAD_MAGIC_BYTES").unwrap();
         assert!(ArenaIndex::load_snapshot(&path).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_remove_single_hard_link_preserves_other_links() {
+        let mut idx = ArenaIndex::new();
+        let vol = idx.add_volume("C:\\");
+        let dir_a = idx.insert_entry(EntryInput {
+            volume_idx: vol,
+            file_ref: 10,
+            parent_idx: u32::MAX,
+            name: "DirA",
+            flags: FLAG_IS_DIR,
+            size: 0,
+            modified: 100,
+        });
+        let dir_b = idx.insert_entry(EntryInput {
+            volume_idx: vol,
+            file_ref: 11,
+            parent_idx: u32::MAX,
+            name: "DirB",
+            flags: FLAG_IS_DIR,
+            size: 0,
+            modified: 100,
+        });
+        let p1 = idx.insert_new_link(EntryInput {
+            volume_idx: vol,
+            file_ref: 55,
+            parent_idx: dir_a,
+            name: "data.bin",
+            flags: 0,
+            size: 1024,
+            modified: 1000,
+        });
+        let p2 = idx.insert_new_link(EntryInput {
+            volume_idx: vol,
+            file_ref: 55,
+            parent_idx: dir_b,
+            name: "data.bin",
+            flags: 0,
+            size: 1024,
+            modified: 1000,
+        });
+
+        // Unlink only the primary link (DirA); DirB must survive and be promoted to primary!
+        idx.apply_delta(&IndexDelta::DeleteLink {
+            volume: "C:\\".to_string(),
+            file_ref: 55,
+            parent_ref: 10,
+            name: "data.bin".to_string(),
+        });
+
+        assert!(idx.records[p1 as usize].is_tombstone());
+        assert!(!idx.records[p2 as usize].is_tombstone());
+        assert_eq!(idx.ref_to_idx.get(&(vol, 55)).copied(), Some(p2));
+        assert_eq!(idx.live_count, 3);
+        assert!(idx.validate().is_ok());
     }
 
     #[test]

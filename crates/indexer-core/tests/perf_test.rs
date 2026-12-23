@@ -36,6 +36,22 @@ fn test_search_one_million_entries_latency() {
 
     assert_eq!(index.live_count, 1_000_001);
 
+    // Verify compact RAM footprint for 1M entries (< 120 MiB total across records, arena & map).
+    let records_bytes = index.records.len() * std::mem::size_of::<indexer_core::FileEntry>();
+    let arena_bytes = index.names_arena.len();
+    let approx_map_bytes = index.ref_to_idx.len() * 24;
+    let total_mib = (records_bytes + arena_bytes + approx_map_bytes) as f64 / (1024.0 * 1024.0);
+    println!(
+        "1M index memory footprint: {:.1} MiB (records: {:.1} MiB, arena: {:.1} MiB)",
+        total_mib,
+        records_bytes as f64 / (1024.0 * 1024.0),
+        arena_bytes as f64 / (1024.0 * 1024.0)
+    );
+    assert!(
+        total_mib < 120.0,
+        "1M entries footprint {total_mib:.1} MiB exceeded 120 MiB budget"
+    );
+
     let cancel = AtomicBool::new(false);
     let t0 = Instant::now();
     let results = search_index(&index, "hyper_secret ext:rs", 200, &cancel);

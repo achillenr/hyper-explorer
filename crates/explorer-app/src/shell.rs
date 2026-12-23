@@ -4,7 +4,9 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{S_FALSE, S_OK};
-use windows::Win32::Storage::FileSystem::GetLogicalDrives;
+use windows::Win32::Storage::FileSystem::{
+    GetLogicalDrives, MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVE_FILE_FLAGS,
+};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::Shell::{
     ILCreateFromPathW, ILFree, SHFileOperationW, SHOpenFolderAndSelectItems, ShellExecuteW,
@@ -107,6 +109,33 @@ pub fn validate_new_filename(raw: &str) -> Result<&str> {
     }
 
     Ok(name)
+}
+
+/// Atomically renames `old_path` to `new_name` in the same parent directory using
+/// Win32 `MoveFileExW` WITHOUT `MOVEFILE_REPLACE_EXISTING` (eliminating TOCTOU race windows
+/// between `exists()` and `rename()`), while allowing case-only renames on NTFS.
+pub fn rename_no_replace(old_path: &Path, new_name: &str) -> Result<PathBuf> {
+    let valid_name = validate_new_filename(new_name)?;
+    let Some(parent) = old_path.parent() else {
+        bail!("Impossible de déterminer le dossier parent");
+    };
+    let new_path = parent.join(valid_name);
+    let case_only = old_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|old| old.eq_ignore_ascii_case(valid_name));
+
+    let flags = if case_only {
+        MOVEFILE_REPLACE_EXISTING
+    } else {
+        MOVE_FILE_FLAGS(0)
+    };
+
+    let src_w = to_wide_null(old_path.as_os_str());
+    let dst_w = to_wide_null(new_path.as_os_str());
+    unsafe { MoveFileExW(PCWSTR(src_w.as_ptr()), PCWSTR(dst_w.as_ptr()), flags) }
+        .map_err(|e| anyhow::anyhow!("Erreur renommage (fichier existant ou verrouillé) : {e}"))?;
+    Ok(new_path)
 }
 
 pub fn list_drives() -> Vec<String> {
@@ -265,5 +294,34 @@ mod tests {
         // Unicode Bidi override spoofing (e.g. RLO U+202E) must be rejected.
         assert!(validate_new_filename("facture_\u{202E}gpj.exe").is_err());
         assert!(validate_new_filename("del\x7Fname.txt").is_err());
+    }
+
+    #[test]
+    fn test_rename_no_replace_refuses_overwrite_and_allows_case_rename() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "hyper_explorer_rename_test_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let a = dir.join("alpha.txt");
+        let b = dir.join("beta.txt");
+        std::fs::write(&a, b"A").unwrap();
+        std::fs::write(&b, b"B").unwrap();
+
+        // Must refuse to overwrite existing `beta.txt` atomically via MoveFileExW
+        assert!(rename_no_replace(&a, "beta.txt").is_err());
+        assert_eq!(std::fs::read(&b).unwrap(), b"B");
+
+        // Case-only rename must succeed
+        let renamed = rename_no_replace(&a, "ALPHA.txt").unwrap();
+        assert_eq!(renamed.file_name().unwrap().to_str().unwrap(), "ALPHA.txt");
+        assert_eq!(std::fs::read(&renamed).unwrap(), b"A");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

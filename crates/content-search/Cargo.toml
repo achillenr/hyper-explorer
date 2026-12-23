@@ -9,4 +9,3 @@ crossbeam-channel.workspace = true
 rayon.workspace = true
 grep-searcher.workspace = true
 grep-regex.workspace = true
-grep-matcher.workspace = true

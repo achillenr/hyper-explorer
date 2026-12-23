@@ -48,6 +48,7 @@ const MAX_CONCURRENT_CLIENTS: usize = 16;
 /// Maximum time allowed for a client to drain a single framed write before disconnection.
 const PIPE_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const ENRICH_BATCH_SIZE: usize = 2_048;
+const HOTPLUG_CHECK_INTERVAL: Duration = Duration::from_secs(15);
 
 static CONSOLE_RUNNING: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 
@@ -479,11 +480,18 @@ fn run_usn_watcher(
     enrich_reset: Arc<AtomicBool>,
 ) {
     let mut error_backoff: HashMap<String, Instant> = HashMap::new();
+    let mut last_hotplug_check = Instant::now();
 
     while running.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(250));
         if !running.load(Ordering::Acquire) {
             break;
+        }
+
+        // Periodically detect hot-plugged or unmounted NTFS volumes (e.g. external USB SSDs).
+        if last_hotplug_check.elapsed() >= HOTPLUG_CHECK_INTERVAL {
+            last_hotplug_check = Instant::now();
+            handle_volume_hotplug(&shared_index, &clients, &enrich_reset);
         }
 
         let mut cursors = {
@@ -615,13 +623,16 @@ fn run_usn_watcher(
                 drop(guard);
 
                 // Step 2: Stat changed files without holding any RwLock.
+                // If a `USN_REASON_HARD_LINK_CHANGE` path no longer exists on disk, that specific
+                // link was unlinked while other hard links survive -> convert to `DeleteLink`.
                 let mut meta_updates: Vec<(usize, u16, u64, u64, i64)> = Vec::new();
+                let mut unlinked_hard_links: Vec<(usize, u16, u64, u64, String)> = Vec::new();
                 for (delta_i, vol_idx, file_ref, full_path) in paths_to_stat {
                     if !running.load(Ordering::Acquire) {
                         return;
                     }
-                    if let Ok(meta) = std::fs::symlink_metadata(&full_path) {
-                        if meta.is_file() {
+                    match std::fs::symlink_metadata(&full_path) {
+                        Ok(meta) if meta.is_file() => {
                             let real_size = meta.len();
                             let real_mtime = meta
                                 .modified()
@@ -631,12 +642,48 @@ fn run_usn_watcher(
                                 .unwrap_or(0);
                             meta_updates.push((delta_i, vol_idx, file_ref, real_size, real_mtime));
                         }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            if let IndexDelta::Upsert {
+                                parent_ref,
+                                name,
+                                is_hard_link: true,
+                                ..
+                            } = &deltas[delta_i]
+                            {
+                                unlinked_hard_links.push((
+                                    delta_i,
+                                    vol_idx,
+                                    file_ref,
+                                    *parent_ref,
+                                    name.clone(),
+                                ));
+                            }
+                        }
+                        _ => {}
                     }
                 }
 
-                // Step 3: Briefly re-acquire write lock to apply enriched sizes & compact if needed.
+                // Step 3: Briefly re-acquire write lock to apply enriched sizes, remove unlinked
+                // hard links, and compact if needed.
                 {
                     let mut guard = shared_index.write().unwrap_or_else(|e| e.into_inner());
+                    for (delta_i, vol_idx, file_ref, parent_ref, name) in unlinked_hard_links {
+                        let parent_idx = guard
+                            .ref_to_idx
+                            .get(&(vol_idx, parent_ref))
+                            .copied()
+                            .unwrap_or(u32::MAX);
+                        guard.remove_link(vol_idx, file_ref, parent_idx, &name);
+                        if let IndexDelta::Upsert { volume, .. } = &deltas[delta_i] {
+                            let vol_name = volume.clone();
+                            deltas[delta_i] = IndexDelta::DeleteLink {
+                                volume: vol_name,
+                                file_ref,
+                                parent_ref,
+                                name,
+                            };
+                        }
+                    }
                     for (delta_i, vol_idx, file_ref, real_size, real_mtime) in meta_updates {
                         if let IndexDelta::Upsert { size, modified, .. } = &mut deltas[delta_i] {
                             *size = real_size;
@@ -664,6 +711,65 @@ fn run_usn_watcher(
                     }
                 }
             }
+        }
+    }
+}
+
+fn handle_volume_hotplug(
+    shared_index: &Arc<RwLock<ArenaIndex>>,
+    clients: &ClientList,
+    enrich_reset: &Arc<AtomicBool>,
+) {
+    let current_drives = enumerate_ntfs_drives();
+    let tracked: Vec<String> = {
+        let guard = shared_index.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .usn_cursors
+            .iter()
+            .map(|(d, _, _)| d.clone())
+            .collect()
+    };
+
+    let added: Vec<String> = current_drives
+        .iter()
+        .filter(|d| !tracked.iter().any(|t| t.eq_ignore_ascii_case(d)))
+        .cloned()
+        .collect();
+    let removed: Vec<String> = tracked
+        .iter()
+        .filter(|t| !current_drives.iter().any(|d| d.eq_ignore_ascii_case(t)))
+        .cloned()
+        .collect();
+
+    if added.is_empty() && removed.is_empty() {
+        return;
+    }
+
+    let mut guard = shared_index.write().unwrap_or_else(|e| e.into_inner());
+    for drive in &removed {
+        info!("NTFS volume unmounted: {drive}; removing entries");
+        let vol_idx = guard.add_volume(drive.as_str());
+        guard.tombstone_volume(vol_idx);
+        guard
+            .usn_cursors
+            .retain(|(d, _, _)| !d.eq_ignore_ascii_case(drive));
+    }
+    for drive in &added {
+        info!("New NTFS volume detected: {drive}; scanning MFT");
+        if let Err(e) = scan_volume_mft(drive, &mut guard) {
+            warn!("Hot-plug MFT scan failed for {drive}: {e:?}");
+        }
+    }
+    if guard.needs_compaction() {
+        guard.compact();
+    }
+    if !added.is_empty() {
+        enrich_reset.store(true, Ordering::Release);
+    }
+    if has_connected_clients(clients) {
+        if let Ok(frame) = encode_frame(&ServiceMessageRef::FullSnapshot(&guard)) {
+            drop(guard);
+            broadcast_frame(clients, Arc::new(frame));
         }
     }
 }
