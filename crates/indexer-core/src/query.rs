@@ -3,7 +3,7 @@ use chrono::{Duration, NaiveDate, Utc};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use rayon::prelude::*;
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use std::cmp::Reverse;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -89,10 +89,14 @@ impl ParsedQuery {
                 q.only_files = true;
             } else if token.starts_with('/') && token.ends_with('/') && token.len() > 2 {
                 let pat = &token[1..token.len() - 1];
-                if let Ok(re) = Regex::new(&format!("(?i){pat}")) {
+                if let Ok(re) = RegexBuilder::new(pat)
+                    .case_insensitive(true)
+                    .size_limit(10 * 1024 * 1024)
+                    .build()
+                {
                     q.regexes.push(re);
                 } else {
-                    // Fall back to literal term if regex is incomplete while user is typing.
+                    // Fall back to literal term if regex is incomplete or exceeds memory limit.
                     q.terms.push(pat.to_string());
                 }
             } else {
@@ -575,5 +579,10 @@ mod tests {
         });
         let fr_res = search_index(&fr_idx, "path:TÉLÉCHARGEMENTS ext:pdf", 50, &cancel);
         assert_eq!(fr_res.len(), 1);
+
+        // Pathological regex must hit size_limit and fall back cleanly without OOM/panic
+        let huge_re = ParsedQuery::parse("/a{9999999}/");
+        assert!(huge_re.regexes.is_empty());
+        assert_eq!(huge_re.terms, vec!["a{9999999}"]);
     }
 }

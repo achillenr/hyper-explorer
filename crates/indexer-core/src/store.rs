@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SNAPSHOT_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 pub const FLAG_IS_DIR: u16 = 1 << 0;
 pub const FLAG_IS_HIDDEN: u16 = 1 << 1;
@@ -594,7 +597,7 @@ impl ArenaIndex {
             if !rec.is_tombstone() {
                 computed_live += 1;
             }
-            if vol_len > 0 && (rec.volume_idx as usize) >= vol_len {
+            if (rec.volume_idx as usize) >= vol_len {
                 bail!(
                     "Record {i} has out-of-bounds volume_idx {} (volumes: {vol_len})",
                     rec.volume_idx
@@ -606,6 +609,9 @@ impl ArenaIndex {
                 .context("Record name range overflow")?;
             if end > arena_len {
                 bail!("Record {i} name slice [{start}..{end}] exceeds names_arena len {arena_len}");
+            }
+            if std::str::from_utf8(&self.names_arena[start..end]).is_err() {
+                bail!("Record {i} name slice [{start}..{end}] is not valid UTF-8");
             }
             if rec.parent_idx != u32::MAX && (rec.parent_idx as usize) >= rec_len {
                 bail!(
@@ -626,13 +632,13 @@ impl ArenaIndex {
             if (idx as usize) >= rec_len {
                 bail!("ref_to_idx points to out-of-bounds record {idx}");
             }
-            if vol_len > 0 && (vol as usize) >= vol_len {
+            if (vol as usize) >= vol_len {
                 bail!("ref_to_idx references out-of-bounds volume {vol}");
             }
         }
 
         for (&(vol, _), indices) in &self.hard_links {
-            if vol_len > 0 && (vol as usize) >= vol_len {
+            if (vol as usize) >= vol_len {
                 bail!("hard_links references out-of-bounds volume {vol}");
             }
             for &idx in indices {
@@ -740,12 +746,14 @@ impl ArenaIndex {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        let seq = SNAPSHOT_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(
-            "{}.{}.tmp",
+            "{}.{}.{}.tmp",
             path.file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("index.bin"),
-            std::process::id()
+            std::process::id(),
+            seq
         );
         let tmp_path = path.with_file_name(tmp_name);
 
@@ -1133,5 +1141,31 @@ mod tests {
         assert_eq!(idx.full_path_of(p2), r"C:\DirB\shared.dll");
         assert_eq!(idx.records[p1 as usize].size, 4096);
         assert_eq!(idx.records[p2 as usize].size, 4096);
+    }
+
+    #[test]
+    fn test_validate_rejects_empty_volumes_and_invalid_utf8_arena() {
+        let mut idx = ArenaIndex::new();
+        let vol = idx.add_volume("C:\\");
+        idx.insert_entry(EntryInput {
+            volume_idx: vol,
+            file_ref: 1,
+            parent_idx: u32::MAX,
+            name: "ok.txt",
+            flags: 0,
+            size: 10,
+            modified: 100,
+        });
+        assert!(idx.validate().is_ok());
+
+        // Empty volumes with live records must fail validation
+        let mut empty_vol = idx.clone();
+        empty_vol.volumes.clear();
+        assert!(empty_vol.validate().is_err());
+
+        // Corrupt UTF-8 byte in names_arena must fail validation
+        let mut bad_utf8 = idx;
+        bad_utf8.names_arena[0] = 0xFF;
+        assert!(bad_utf8.validate().is_err());
     }
 }

@@ -202,4 +202,21 @@ mod tests {
         let mut cursor = Cursor::new(bad_magic.as_slice());
         assert!(read_frame(&mut cursor).is_err());
     }
+
+    #[test]
+    fn test_read_frame_fuzz_corrupted_inputs_never_panic() {
+        let cases: &[&[u8]] = &[
+            b"",
+            b"HX",
+            b"HXIP",
+            b"HXIP\x01\x00\x00\x00\x00\x00",    // wrong version
+            b"HXIP\x03\x00\x05\x00\x00\x00abc", // truncated payload
+            b"HXIP\x03\x00\x04\x00\x00\x00\xFF\xFF\xFF\xFF", // bogus bincode variant
+            b"HXIP\x03\x00\x09\x00\x00\x00\x00\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF", // huge varint len
+        ];
+        for raw in cases {
+            let mut cursor = Cursor::new(*raw);
+            assert!(read_frame(&mut cursor).is_err());
+        }
+    }
 }

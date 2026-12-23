@@ -13,7 +13,7 @@ pub fn scan_directories_fallback(roots: &[PathBuf], cancel: &AtomicBool) -> Aren
     let mut synthetic_ref: u64 = 1;
 
     for root in roots {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Acquire) {
             break;
         }
         let vol_str = root.to_string_lossy().to_string();
@@ -21,7 +21,7 @@ pub fn scan_directories_fallback(roots: &[PathBuf], cancel: &AtomicBool) -> Aren
         let mut path_to_idx: FxHashMap<PathBuf, u32> = FxHashMap::default();
 
         for entry in WalkDir::new(root).skip_hidden(false).follow_links(false) {
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.load(Ordering::Acquire) {
                 break;
             }
             let Ok(dir_entry) = entry else {

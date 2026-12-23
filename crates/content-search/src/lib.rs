@@ -93,6 +93,7 @@ pub fn search_file_contents(
 
     let matcher = RegexMatcherBuilder::new()
         .case_smart(true)
+        .size_limit(10 * 1024 * 1024)
         .build(pattern)
         .or_else(|_| {
             RegexMatcherBuilder::new()
@@ -114,8 +115,8 @@ pub fn search_file_contents(
             if cancel.load(Ordering::Relaxed) || count.load(Ordering::Relaxed) >= max_results {
                 return;
             }
-            // Skip very large files (> 32 MB) in interactive search to keep latency minimal
-            let Ok(meta) = std::fs::metadata(&path) else {
+            // Use symlink_metadata to avoid following symlinks into huge/network targets.
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 return;
             };
             if !meta.is_file() || meta.len() > MAX_SEARCHABLE_FILE_BYTES {
@@ -247,6 +248,21 @@ mod tests {
         search_file_contents(vec![file_path], "needle", 10, tx, &cancel).unwrap();
 
         assert_eq!(rx.try_iter().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_pathological_regex_falls_back_without_oom() {
+        let dir = unique_temp_dir("pathological");
+        let file_path = dir.join("sample.txt");
+        std::fs::write(&file_path, "a{9999999} literal match\n").unwrap();
+
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let cancel = AtomicBool::new(false);
+        search_file_contents(vec![file_path], "a{9999999}", 10, tx, &cancel).unwrap();
+
+        let matches: Vec<_> = rx.try_iter().collect();
+        assert_eq!(matches.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

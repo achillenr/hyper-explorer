@@ -22,8 +22,7 @@ use windows::Win32::Security::Authorization::{
 };
 use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::Storage::FileSystem::{
-    FlushFileBuffers, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
-    PIPE_ACCESS_OUTBOUND,
+    WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_OUTBOUND,
 };
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows::Win32::System::Pipes::{
@@ -587,51 +586,77 @@ fn run_usn_watcher(
             }
 
             if !deltas.is_empty() {
-                // Two-pass batch apply resolves child entries arriving before their parent dir.
-                guard.apply_deltas(&deltas);
-                for d in &mut deltas {
-                    if let IndexDelta::Upsert {
-                        volume,
-                        file_ref,
-                        size,
-                        modified,
-                        ..
-                    } = d
-                    {
-                        let vol_idx = guard.add_volume(volume.as_str());
-                        if let Some(&idx) = guard.ref_to_idx.get(&(vol_idx, *file_ref)) {
-                            if !guard.records[idx as usize].is_dir() {
-                                let full_path = guard.full_path_of(idx);
-                                if let Ok(meta) = std::fs::symlink_metadata(&full_path) {
-                                    let real_size = meta.len();
-                                    let real_mtime = meta
-                                        .modified()
-                                        .ok()
-                                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                                        .map(|dur| dur.as_secs() as i64)
-                                        .unwrap_or(*modified);
-                                    *size = real_size;
-                                    *modified = real_mtime;
-                                    guard.update_meta_by_ref(
-                                        vol_idx, *file_ref, real_size, real_mtime,
-                                    );
+                // Step 1: Apply structural deltas under write lock and collect paths to stat.
+                let paths_to_stat: Vec<(usize, u16, u64, String)> = {
+                    let mut paths = Vec::new();
+                    guard.apply_deltas(&deltas);
+                    for (delta_i, d) in deltas.iter().enumerate() {
+                        if let IndexDelta::Upsert {
+                            volume,
+                            file_ref,
+                            flags,
+                            ..
+                        } = d
+                        {
+                            if (*flags & indexer_core::FLAG_IS_DIR) == 0 {
+                                let vol_idx = guard.add_volume(volume.as_str());
+                                if let Some(&idx) = guard.ref_to_idx.get(&(vol_idx, *file_ref)) {
+                                    let full_path = guard.full_path_of(idx);
+                                    if !full_path.is_empty() {
+                                        paths.push((delta_i, vol_idx, *file_ref, full_path));
+                                    }
                                 }
                             }
                         }
                     }
-                }
-
-                if guard.needs_compaction() {
-                    info!(
-                        "Compacting ArenaIndex (records: {}, live: {})",
-                        guard.records.len(),
-                        guard.live_count
-                    );
-                    guard.compact();
-                    enrich_reset.store(true, Ordering::Release);
-                }
-
+                    paths
+                };
+                // Release write lock BEFORE performing disk syscalls so readers never stall.
                 drop(guard);
+
+                // Step 2: Stat changed files without holding any RwLock.
+                let mut meta_updates: Vec<(usize, u16, u64, u64, i64)> = Vec::new();
+                for (delta_i, vol_idx, file_ref, full_path) in paths_to_stat {
+                    if !running.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if let Ok(meta) = std::fs::symlink_metadata(&full_path) {
+                        if meta.is_file() {
+                            let real_size = meta.len();
+                            let real_mtime = meta
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                .map(|dur| dur.as_secs() as i64)
+                                .unwrap_or(0);
+                            meta_updates.push((delta_i, vol_idx, file_ref, real_size, real_mtime));
+                        }
+                    }
+                }
+
+                // Step 3: Briefly re-acquire write lock to apply enriched sizes & compact if needed.
+                {
+                    let mut guard = shared_index.write().unwrap_or_else(|e| e.into_inner());
+                    for (delta_i, vol_idx, file_ref, real_size, real_mtime) in meta_updates {
+                        if let IndexDelta::Upsert { size, modified, .. } = &mut deltas[delta_i] {
+                            *size = real_size;
+                            if real_mtime > 0 {
+                                *modified = real_mtime;
+                            }
+                        }
+                        guard.update_meta_by_ref(vol_idx, file_ref, real_size, real_mtime);
+                    }
+
+                    if guard.needs_compaction() {
+                        info!(
+                            "Compacting ArenaIndex (records: {}, live: {})",
+                            guard.records.len(),
+                            guard.live_count
+                        );
+                        guard.compact();
+                        enrich_reset.store(true, Ordering::Release);
+                    }
+                }
 
                 if has_connected_clients(&clients) {
                     if let Ok(frame) = encode_frame(&ServiceMessageRef::DeltaBatch(&deltas)) {
@@ -807,8 +832,7 @@ fn write_all_overlapped(
         data = &data[written as usize..];
     }
 
-    unsafe {
-        let _ = FlushFileBuffers(handle);
-    }
+    // Do NOT call `FlushFileBuffers` on a server Named Pipe: it blocks synchronously
+    // until the client drains every byte, bypassing `PIPE_WRITE_TIMEOUT` and stalling shutdown.
     Ok(())
 }

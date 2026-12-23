@@ -94,6 +94,9 @@ impl TabState {
 
     pub fn go_back(&mut self) -> bool {
         if let Some(prev) = self.history_back.pop() {
+            if self.history_forward.len() >= MAX_HISTORY_LEN {
+                self.history_forward.remove(0);
+            }
             self.history_forward.push(self.current_dir.clone());
             self.set_dir(prev);
             true
@@ -667,6 +670,9 @@ impl HyperExplorerApp {
                 self.toggle_launcher_mode(ctx);
             } else if !self.search_query.is_empty() {
                 self.clear_search();
+            } else {
+                let tab = &mut self.tabs[self.active_tab];
+                tab.address_input = tab.current_dir.to_string_lossy().to_string();
             }
         }
 
